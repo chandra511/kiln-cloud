@@ -220,9 +220,9 @@
       const hosts = devices.filter(device => device.instanceHost);
       const onlineHosts = hosts.filter(device => device.online);
       const command = `node compute-desktop.cjs --name "My computer" --slots 1 --host-instances`;
-      setMarkup(hostsBox, `<p class="compute-panel-body muted">${onlineHosts.length
+      setMarkup(hostsBox, `<div class="compute-panel-body"><p class="muted">${onlineHosts.length
         ? `${number(onlineHosts.length)} ${onlineHosts.length === 1 ? 'device hosts' : 'devices host'} instances. ${esc(onlineHosts.map(device => `${device.name} has ${number(device.instanceHost.maxVcpus - device.instanceHost.usedVcpus)} of ${number(device.instanceHost.maxVcpus)} vCPUs and ${gib(device.instanceHost.maxMemoryMiB - device.instanceHost.usedMemoryMiB)} of ${gib(device.instanceHost.maxMemoryMiB)} GiB free`).join('; '))}. Instances in this pool reach each other by name, for example <code>curl http://web</code>.`
-        : `No online device hosts instances yet. With Docker running on the device, start the desktop agent with <code>--host-instances</code>, for example <code>${esc(command)}</code>.`}${snapshot.relay && !snapshot.relay.available ? ' The instance relay is not running, so instance addresses are unavailable. Install Node.js 22 and restart Kiln.' : ''}</p>`);
+        : `No online device hosts instances yet. With Docker running on the device, start the desktop agent with <code>--host-instances</code>, for example <code>${esc(command)}</code>.`}${snapshot.relay && !snapshot.relay.available ? ' The instance relay is not running, so instance addresses are unavailable. Install Node.js 22 and restart Kiln.' : ''}</p></div>`);
       if (canManage && catalog) {
         const form = panel.querySelector('[data-instance-launch]');
         const { image, plan, deviceId, port } = form.elements;
