@@ -1,0 +1,234 @@
+.kiln-shell-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(13.25rem, 15.5rem);
+  gap: 16px;
+  align-items: start;
+}
+
+.kiln-shell-terminal {
+  --terminal-bg: #251b2d;
+  --terminal-bar: #302439;
+  --terminal-text: #f4eaf6;
+  --terminal-muted: #cdbfd4;
+  --terminal-line: #594762;
+  --terminal-accent: #ffc9a9;
+  min-width: 0;
+  border: 1px solid #44344c;
+  border-radius: var(--radius);
+  background: var(--terminal-bg);
+  color: var(--terminal-text);
+  color-scheme: dark;
+  box-shadow: 0 8px 20px #2b213311;
+}
+
+.kiln-shell-terminal :focus-visible {
+  outline: 2px solid var(--focus-on-dark);
+  outline-offset: 2px;
+}
+
+.kiln-shell-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border-block-end: 1px solid var(--terminal-line);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  background: var(--terminal-bar);
+}
+
+.kiln-shell-title,
+.kiln-shell-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kiln-shell-title h2 { font-size: 0.9375rem; }
+.kiln-shell-title p { color: var(--terminal-muted); font-size: 0.8125rem; }
+.kiln-shell-title p span { margin-inline: 0.15rem; }
+
+.kiln-shell-glyph {
+  display: inline-grid;
+  place-items: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  border: 1px solid var(--terminal-line);
+  border-radius: 8px;
+  background: var(--terminal-bg);
+  color: var(--terminal-accent);
+}
+
+.kiln-shell-role {
+  padding-inline: 4px;
+  color: var(--terminal-accent);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.kiln-shell-tool {
+  border-color: #806d88;
+  background: transparent;
+  color: var(--terminal-text);
+  font-weight: 550;
+}
+
+.kiln-shell-tool:hover:not(:disabled) { background: #4a3652; }
+.kiln-shell-tool:disabled, .kiln-shell-run:disabled { opacity: 0.59; }
+
+.kiln-shell-output {
+  min-height: 16rem;
+  height: clamp(17rem, 46vh, 33rem);
+  padding: 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-color: #806d88 var(--terminal-bg);
+  font: 0.875rem/1.55 var(--mono);
+}
+
+.kiln-shell-output:focus-visible { outline-offset: -3px; }
+.kiln-shell-output::selection, .kiln-shell-output ::selection { color: #261a28; background: #e6caed; }
+
+.kiln-shell-empty { display: grid; gap: 6px; color: var(--terminal-muted); }
+.kiln-shell-empty[hidden] { display: none; }
+.kiln-shell-empty strong { color: var(--terminal-text); }
+.kiln-shell-empty code { color: var(--terminal-accent); }
+
+.kiln-shell-entries {
+  display: grid;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.kiln-shell-entry { min-width: 0; }
+.kiln-shell-echo { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; color: var(--terminal-accent); }
+.kiln-shell-echo code { overflow-wrap: anywhere; white-space: pre-wrap; }
+.kiln-shell-exit { color: var(--terminal-muted); font: 650 0.75rem/1.4 'Segoe UI', system-ui, sans-serif; }
+.kiln-shell-entry-error .kiln-shell-exit { color: #ffb7be; }
+
+.kiln-shell-entry pre {
+  margin: 2px 0 0;
+  padding: 0;
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  color: var(--terminal-text);
+  font: inherit;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.kiln-shell-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 12px 14px 0;
+  border-block-start: 1px solid var(--terminal-line);
+}
+
+.kiln-shell-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding-inline: 10px 8px;
+  border: 1px solid #806d88;
+  border-radius: 7px;
+  background: #1c1522;
+  font: 0.875rem/1.4 var(--mono);
+}
+
+.kiln-shell-input-wrap:focus-within { outline: 2px solid var(--focus-on-dark); outline-offset: 1px; }
+.kiln-shell-input-wrap input:focus-visible { outline: none; }
+.kiln-shell-prompt { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; color: var(--terminal-accent); }
+.kiln-shell-prompt > :last-child { font-size: 1.2rem; }
+
+.kiln-shell-input-wrap input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  min-height: 2.625rem;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--terminal-text);
+}
+
+.kiln-shell-input-wrap input::placeholder { color: #b7a7c1; }
+.kiln-shell-run { background: var(--terminal-accent); color: #2d1c33; }
+.kiln-shell-run:hover:not(:disabled) { background: #ffdfc9; }
+.kiln-shell-run span { display: inline-flex; }
+
+.kiln-shell-keyboard,
+.kiln-shell-completions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 13px;
+  padding: 11px 14px 12px;
+  color: var(--terminal-muted);
+  font-size: 0.8125rem;
+}
+
+.kiln-shell-keyboard kbd {
+  padding: 1px 4px;
+  border: 1px solid #806d88;
+  border-radius: 4px;
+  color: var(--terminal-text);
+  font: inherit;
+}
+
+.kiln-shell-completions { padding-block-end: 0; gap: 7px; }
+.kiln-shell-completions[hidden] { display: none; }
+.kiln-shell-completions .button { font: 0.8125rem/1.35 var(--mono); }
+
+.kiln-shell-reference { min-width: 0; padding: 15px; }
+.kiln-shell-reference-heading h2 { font-size: 1rem; }
+.kiln-shell-reference-heading p, .kiln-shell-scope { margin-top: 4px; color: var(--muted); font-size: 0.8125rem; line-height: 1.5; }
+.kiln-shell-reference ul { display: grid; gap: 6px; margin: 12px 0; padding: 0; list-style: none; }
+
+.kiln-shell-reference li button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fcf9fc;
+  color: var(--green-deep);
+  text-align: start;
+}
+
+.kiln-shell-reference li button:disabled { opacity: 0.65; }
+.kiln-shell-reference li button:hover:not(:disabled) { border-color: var(--control-border); background: #f6eef6; }
+.kiln-shell-reference li button > span { min-width: 0; }
+.kiln-shell-reference li button svg { flex: 0 0 auto; }
+.kiln-shell-reference code { display: block; color: var(--green-deep); font: 650 0.8125rem/1.35 var(--mono); overflow-wrap: anywhere; }
+.kiln-shell-reference small { display: block; margin-top: 2px; color: var(--muted); font-size: 0.75rem; }
+.kiln-shell-scope { padding-block-start: 10px; border-block-start: 1px solid var(--line); }
+.kiln-shell-scope a { color: var(--green-deep); text-decoration: underline; text-underline-offset: 2px; }
+.kiln-shell-load-error { margin-block-start: 12px; padding: 12px 15px; color: var(--muted); }
+
+@media (max-width: 970px) {
+  .kiln-shell-layout { grid-template-columns: minmax(0, 1fr); }
+  .kiln-shell-reference ul { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }
+}
+
+@media (max-width: 460px) {
+  .kiln-shell-bar, .kiln-shell-output { padding-inline: 10px; }
+  .kiln-shell-form, .kiln-shell-keyboard, .kiln-shell-completions { padding-inline: 9px; }
+  .kiln-shell-output { height: 17rem; }
+  .kiln-shell-role { padding-inline: 0; }
+  .kiln-shell-input-wrap { padding-inline: 8px 5px; gap: 5px; }
+  .kiln-shell-run { padding-inline: 10px; }
+  .kiln-shell-run span { display: none; }
+}

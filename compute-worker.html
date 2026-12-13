@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Share this browser's compute capacity with Kiln Cloud.">
+  <title>Share this device · Kiln Cloud</title>
+  <link rel="stylesheet" href="compute-worker.css">
+  <script defer src="compute-worker.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap brand"><span aria-hidden="true">KC</span> Kiln Cloud</div>
+  </header>
+  <main class="wrap page" id="main">
+    <div class="intro">
+      <h1>Share this device</h1>
+      <p>Use this phone or computer to run approved jobs in your connected compute pool.</p>
+    </div>
+
+    <noscript><p class="notice">Enable JavaScript to share compute from this browser.</p></noscript>
+    <p class="notice" id="unavailable" role="alert" hidden></p>
+    <section class="panel" id="pairing-panel" aria-labelledby="pairing-title" hidden>
+      <div class="section-heading">
+        <h2 id="pairing-title">Pair with Kiln Cloud</h2>
+        <p>Enter a pairing code from Shared Projects or Connected compute on the host.</p>
+      </div>
+      <form id="pairing-form" autocomplete="off">
+        <label for="pair-code">Pairing code</label>
+        <input id="pair-code" name="code" maxlength="32" placeholder="AB12-CD34-EF56" required spellcheck="false" autocapitalize="characters" aria-describedby="pair-help">
+        <p class="field-help" id="pair-help">Pairing codes work once and expire after a short time.</p>
+
+        <label for="device-name">Device name</label>
+        <input id="device-name" name="name" maxlength="50" required>
+
+        <div class="two-fields">
+          <div>
+            <label for="device-kind">Device type</label>
+            <select id="device-kind" name="kind">
+              <option value="browser">Browser</option>
+              <option value="mobile">Phone or tablet</option>
+              <option value="laptop">Laptop</option>
+              <option value="desktop">Desktop</option>
+            </select>
+          </div>
+          <div>
+            <label for="device-slots">Worker slots</label>
+            <select id="device-slots" name="slots" aria-describedby="slot-help"><option value="1">1 slot</option></select>
+          </div>
+        </div>
+        <p class="field-help" id="slot-help"></p>
+        <p class="notice" id="pair-error" role="alert" hidden></p>
+        <button type="submit" class="button primary" id="pair-button">Pair and start sharing</button>
+      </form>
+    </section>
+
+    <section class="panel" id="sharing-panel" aria-labelledby="device-title" hidden>
+      <div class="sharing-header">
+        <div>
+          <p class="badge" id="connection-state" role="status">Ready</p>
+          <h2 id="device-title" tabindex="-1"></h2>
+          <p class="field-help" id="device-pool"></p>
+        </div>
+        <button type="button" class="button secondary" id="stop-button">Stop sharing</button>
+      </div>
+      <dl class="metrics">
+        <div><dt>Shared slots</dt><dd id="shared-slots">0</dd></div>
+        <div><dt>Busy slots</dt><dd id="busy-slots">0</dd></div>
+        <div><dt>Completed this session</dt><dd id="completed-jobs">0</dd></div>
+      </dl>
+      <p class="job-note" id="job-note" role="status">Waiting for a job.</p>
+      <p class="field-help">Keep this tab visible to receive new jobs. Locking a phone or switching apps can suspend work.</p>
+    </section>
+
+    <p class="notice" id="stopped-message" role="status" hidden></p>
+    <section class="privacy" aria-labelledby="privacy-title">
+      <h2 id="privacy-title">What this shares</h2>
+      <p>The coordinator receives your device label, type, browser-reported hardware estimates, and job results. This page runs bundled prime-count jobs in separate worker threads. One slot allows one job at a time.</p>
+    </section>
+  </main>
+</body>
+</html>

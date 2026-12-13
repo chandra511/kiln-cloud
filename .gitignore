@@ -1,0 +1,24 @@
+# Local workshop state (devices, tokens, jobs, projects)
+/.kiln-local/
+
+# Local tool and editor settings
+/.claude/
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Certificates, keys and secrets
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+.env
+.env.*
+
+# Dependencies and OS files
+node_modules/
+Thumbs.db
+.DS_Store
