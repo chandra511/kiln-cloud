@@ -59,9 +59,10 @@ function Get-KilnComputeDigest {
 
 function Get-KilnComputeDocument {
     return [pscustomobject]@{
-        version = 3
+        version = 4
         devices = $script:KilnCompute.Devices.ToArray()
         jobs = $script:KilnCompute.Jobs.ToArray()
+        instances = $script:KilnCompute.Instances.ToArray()
     }
 }
 
@@ -72,8 +73,11 @@ function Set-KilnComputeDocument {
     foreach ($device in $Document.devices) { $devices.Add($device) }
     $jobs = [System.Collections.Generic.List[object]]::new()
     foreach ($job in $Document.jobs) { $jobs.Add($job) }
+    $instances = [System.Collections.Generic.List[object]]::new()
+    if ($null -ne $Document.instances) { foreach ($instance in $Document.instances) { $instances.Add($instance) } }
     $script:KilnCompute.Devices = $devices
     $script:KilnCompute.Jobs = $jobs
+    $script:KilnCompute.Instances = $instances
 }
 
 function Test-KilnComputeProjectId {
@@ -145,6 +149,9 @@ function Initialize-ComputeCoordinator {
         StatePath = if ($StatePath) { [System.IO.Path]::GetFullPath($StatePath) } else { '' }
         Devices = [System.Collections.Generic.List[object]]::new()
         Jobs = [System.Collections.Generic.List[object]]::new()
+        Instances = [System.Collections.Generic.List[object]]::new()
+        # Command results are kept in memory only, so large outputs never reach the saved state file.
+        Commands = [System.Collections.Generic.List[object]]::new()
         Codes = @{}
         Checkpoint = $null
     }
@@ -154,13 +161,14 @@ function Initialize-ComputeCoordinator {
     if (-not [System.IO.File]::Exists($path)) { return }
 
     $file = [System.IO.FileInfo]::new($path)
-    if ($file.Length -gt 2097152 -or ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+    if ($file.Length -gt 8388608 -or ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
         throw 'The local compute state file is too large or uses an unsupported path.'
     }
     try {
         $document = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($path, $script:KilnComputeUtf8)) -ErrorAction Stop
-        if ($document.version -notin @(1, 2, 3) -or $document.devices -isnot [array] -or $document.jobs -isnot [array] -or
-            $document.devices.Count -gt $script:KilnComputeMaxStoredDevices -or $document.jobs.Count -gt $script:KilnComputeMaxStoredJobs) {
+        if ($document.version -notin @(1, 2, 3, 4) -or $document.devices -isnot [array] -or $document.jobs -isnot [array] -or
+            $document.devices.Count -gt $script:KilnComputeMaxStoredDevices -or $document.jobs.Count -gt $script:KilnComputeMaxStoredJobs -or
+            ($document.version -eq 4 -and ($document.instances -isnot [array] -or $document.instances.Count -gt $script:KilnInstanceMaxStored))) {
             throw 'Unsupported compute state.'
         }
         foreach ($record in ($document.devices + $document.jobs)) {
@@ -180,7 +188,11 @@ function Initialize-ComputeCoordinator {
                 throw 'Invalid saved device.'
             }
             Add-KilnComputeDefault $device 'rejectedResults' 0
+            Add-KilnComputeDefault $device 'instanceHost' $null
             $device.connected = $false
+        }
+        foreach ($instance in $script:KilnCompute.Instances) {
+            if (-not (Test-KilnSavedInstance $instance)) { throw 'Invalid saved instance.' }
         }
         foreach ($job in @($script:KilnCompute.Jobs)) {
             # Version 2 and earlier saved only known-answer preset jobs.
@@ -210,7 +222,7 @@ function Initialize-ComputeCoordinator {
                 $changed = $true
             }
         }
-        if ($changed -or $document.version -ne 3) { Save-KilnComputeDocument }
+        if ($changed -or $document.version -ne 4) { Save-KilnComputeDocument }
     }
     catch {
         throw 'The local compute state could not be restored. Its saved file was preserved.'
@@ -297,6 +309,7 @@ function Get-KilnComputePublicDevice {
         lastSeenAt = $Device.lastSeenAt
         pairedAt = $Device.pairedAt
         rejectedResults = [int]$Device.rejectedResults
+        instanceHost = Get-KilnInstanceHostView $Device
     }
 }
 
@@ -360,6 +373,7 @@ function Clear-KilnComputeExpired {
             $script:KilnCompute.Codes.Remove($digest)
         }
     }
+    Clear-KilnInstanceCommands $Now
     foreach ($job in @($script:KilnCompute.Jobs)) {
         if ($job.status -cne 'running') { continue }
         if ([DateTimeOffset]::Parse($job.leaseExpiresAt) -le $Now) {
@@ -472,6 +486,9 @@ function Get-KilnComputeOverview {
             busySlots = $busySlots
             queuedJobs = @($jobs | Where-Object { $_.status -ceq 'queued' }).Count
         }
+        instances = @($script:KilnCompute.Instances | Where-Object { ([string]$_.projectId) -ceq $ProjectId } |
+            Sort-Object -Property createdAt -Descending | ForEach-Object { Get-KilnPublicInstance $_ $Now })
+        instanceCatalog = Get-KilnInstanceCatalog
         jobPresets = $script:KilnComputePresets
         rangeLimits = @{
             maxEnd = $script:KilnComputeRangeMaxEnd
@@ -532,6 +549,9 @@ function Add-KilnComputeDevice {
     if ($poolDevices.Count -ge $script:KilnComputeMaxDevices -or $script:KilnCompute.Devices.Count -ge $script:KilnComputeMaxStoredDevices) {
         return New-KilnComputeResponse '409 Conflict' @{ error = 'The device registry is full. Remove an unused device before pairing another.' }
     }
+    if ($null -ne $Body.instanceHost -and $Body.kind -cnotin @('desktop', 'laptop', 'native')) {
+        return New-KilnComputeResponse '400 Bad Request' @{ error = 'Only desktop agents can host instances.' }
+    }
     $token = New-KilnComputeRandomText -Size 32
     $device = [pscustomobject]@{
         id = New-KilnComputeId 'dev'
@@ -547,6 +567,10 @@ function Add-KilnComputeDevice {
         pairedAt = $Now.ToString('o')
         lastSeenAt = $Now.ToString('o')
         rejectedResults = 0
+        instanceHost = $null
+    }
+    if (-not (Set-KilnInstanceHost $device $Body.instanceHost)) {
+        return New-KilnComputeResponse '400 Bad Request' @{ error = 'Report hosting capacity as whole vCPUs and MiB of memory.' }
     }
     Set-KilnComputeChanged
     $script:KilnCompute.Devices.Add($device)
@@ -866,6 +890,11 @@ function Remove-KilnComputeDevice {
             Reset-KilnComputeLease $job $Now 'The device was removed before returning a result.'
         }
     }
+    foreach ($instance in $script:KilnCompute.Instances) {
+        if ($instance.deviceId -ceq $device.id -and $instance.status -cne 'terminated') {
+            Set-KilnInstanceTerminated $instance $Now 'The host device was removed. Its agent deletes the container when it next connects.'
+        }
+    }
     [void]$script:KilnCompute.Devices.Remove($device)
     return New-KilnComputeResponse '200 OK' @{ deviceId = $device.id; projectId = $device.projectId; revoked = $true }
 }
@@ -875,6 +904,12 @@ function Get-KilnComputeClaim {
 
     if ($null -ne $Body.heartbeatOnly -and $Body.heartbeatOnly -isnot [bool]) {
         return New-KilnComputeResponse '400 Bad Request' @{ error = 'Heartbeat-only mode must be true or false.' }
+    }
+    if ($null -ne $Body.instanceHost -and $Device.kind -cnotin @('desktop', 'laptop', 'native')) {
+        return New-KilnComputeResponse '400 Bad Request' @{ error = 'Only desktop agents can host instances.' }
+    }
+    if (-not (Set-KilnInstanceHost $Device $Body.instanceHost)) {
+        return New-KilnComputeResponse '400 Bad Request' @{ error = 'Report hosting capacity as whole vCPUs and MiB of memory.' }
     }
     # Each heartbeat renews the leases of jobs this device is still running. The renewal is not saved:
     # a coordinator restart requeues running jobs anyway.
@@ -926,12 +961,19 @@ function Get-KilnComputeClaim {
     }
     $Device.connected = $true
     $Device.lastSeenAt = $Now.ToString('o')
-    return New-KilnComputeResponse '200 OK' @{
+    $reply = @{
         job = $work
         projectId = $Device.projectId
         activeLeaseIds = $leaseIds.ToArray()
         heartbeatSeconds = $script:KilnComputeHeartbeatSeconds
     }
+    if ($Device.PSObject.Properties['instanceHost'] -and $null -ne $Device.instanceHost) {
+        $assignments = Get-KilnInstanceAssignments $Device $Now
+        $reply.deviceId = $Device.id
+        $reply.instances = $assignments.instances
+        $reply.commands = $assignments.commands
+    }
+    return New-KilnComputeResponse '200 OK' $reply
 }
 
 function Set-KilnComputeResult {
@@ -1006,9 +1048,12 @@ function Invoke-ComputeCoordinator {
         [string]$ProjectId = ''
     )
 
-    $workerPaths = @('/api/compute/pair', '/api/compute/worker/claim', '/api/compute/worker/result', '/api/compute/worker/disconnect')
-    $adminPaths = @('/api/compute/overview', '/api/compute/pairing', '/api/compute/jobs', '/api/compute/jobs/cancel', '/api/compute/devices/revoke')
-    if ($Path -cnotin ($workerPaths + $adminPaths) -or ($WorkerOnly -and $Path -cnotin $workerPaths) -or
+    $workerPaths = @('/api/compute/pair', '/api/compute/worker/claim', '/api/compute/worker/result', '/api/compute/worker/disconnect',
+        '/api/compute/worker/instances', '/api/compute/worker/command-result')
+    $adminPaths = @('/api/compute/overview', '/api/compute/pairing', '/api/compute/jobs', '/api/compute/jobs/cancel', '/api/compute/devices/revoke',
+        '/api/compute/instances', '/api/compute/instances/action', '/api/compute/instances/command', '/api/compute/instances/command/result')
+    $relayPaths = @('/api/compute/relay/authorize')
+    if ($Path -cnotin ($workerPaths + $adminPaths + $relayPaths) -or ($WorkerOnly -and $Path -cnotin $workerPaths) -or
         ($ProjectId -and $Path -cnotin $adminPaths)) {
         return New-KilnComputeResponse '404 Not Found' @{ error = 'This compute route was not found.' }
     }
@@ -1045,6 +1090,13 @@ function Invoke-ComputeCoordinator {
             '/api/compute/worker/claim' { Get-KilnComputeClaim $device $Body $now }
             '/api/compute/worker/result' { Set-KilnComputeResult $device $Body $now }
             '/api/compute/worker/disconnect' { Disconnect-KilnComputeWorker $device $now }
+            '/api/compute/worker/instances' { Set-KilnInstanceReport $device $Body $now }
+            '/api/compute/worker/command-result' { Set-KilnInstanceCommandResult $device $Body $now }
+            '/api/compute/instances' { Add-KilnInstance $Body $now $ProjectId }
+            '/api/compute/instances/action' { Set-KilnInstanceAction $Body $now $ProjectId }
+            '/api/compute/instances/command' { Add-KilnInstanceCommand $Body $now $ProjectId }
+            '/api/compute/instances/command/result' { Get-KilnInstanceCommandResult $Body $ProjectId }
+            '/api/compute/relay/authorize' { Get-KilnRelayAuthorization $Body }
         }
         if ($null -ne $script:KilnCompute.Checkpoint) { Save-KilnComputeDocument }
         return $response
@@ -1061,3 +1113,5 @@ function Invoke-ComputeCoordinator {
         $script:KilnCompute.Checkpoint = $null
     }
 }
+
+. (Join-Path $PSScriptRoot 'compute-instances.ps1')

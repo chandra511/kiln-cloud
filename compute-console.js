@@ -13,6 +13,11 @@
     let refreshFailure = '';
     let presetId = '';
     let targetId = '';
+    // Instance launch choices survive the periodic refresh.
+    const launchChoice = { image: '', plan: '', deviceId: '' };
+    let consoleInstanceId = '';
+    let commandState = null;
+    let commandPending = false;
 
     const base = '/api/compute';
     const period = 2200;
@@ -43,6 +48,12 @@
           <section class="panel compute-panel"><div class="panel-header"><div><h2>Queue a CPU job</h2><p>Run a quick known-answer test, or split a prime range into chunks across your devices.</p></div></div><form class="compute-panel-body compute-job-form" data-compute-queue><div class="form-field"><label for="compute-preset">Workload</label><select id="compute-preset" name="presetId" required disabled></select></div><div class="form-field"><label for="compute-target">Target</label><select id="compute-target" name="deviceId" disabled><option value="">Any available device</option></select></div><fieldset class="compute-range-fields" data-compute-range hidden><legend class="visually-hidden">Prime range</legend><div class="form-field"><label for="compute-start">From</label><input id="compute-start" name="start" type="number" min="0" step="1" value="1" inputmode="numeric" disabled></div><div class="form-field"><label for="compute-end">Through</label><input id="compute-end" name="end" type="number" min="0" step="1" value="10000000000" inputmode="numeric" disabled></div><div class="form-field"><label for="compute-chunks">Chunks</label><input id="compute-chunks" name="chunks" type="number" min="1" max="32" step="1" value="16" inputmode="numeric" disabled></div><label class="compute-check"><input type="checkbox" name="crossCheck" checked disabled> Cross-check each chunk on two different devices</label><p class="muted">Each chunk covers up to 1,000,000,000 numbers and must finish within 15 minutes. Cross-checking needs two online devices.</p></fieldset><button type="submit" class="button primary" disabled>Queue job</button></form></section>
         </div>` : ''}
         <section class="panel compute-panel"><div class="panel-header"><div><h2>Device capacity</h2><p data-compute-capacity role="status">Connecting to the coordinator…</p></div><button type="button" class="button secondary" data-compute-action="refresh">Refresh</button></div><div data-compute-devices></div></section>
+        <section class="panel compute-panel instance-panel"><div class="panel-header"><div><h2>Server instances</h2><p>Run Linux servers as containers on devices that host instances. Each one gets its own address through Kiln.</p></div></div>
+          <div data-instance-hosts></div>
+          ${canManage ? `<form class="compute-panel-body instance-form" data-instance-launch><div class="form-field"><label for="instance-name">Name</label><input id="instance-name" name="name" required maxlength="40" pattern="[a-z0-9][a-z0-9\\-]{0,39}" placeholder="web-1" autocomplete="off" disabled><small class="muted">Lowercase letters, numbers, and hyphens.</small></div><div class="form-field"><label for="instance-image">Image</label><select id="instance-image" name="image" required disabled></select></div><div class="form-field"><label for="instance-plan">Plan</label><select id="instance-plan" name="plan" required disabled></select></div><div class="form-field"><label for="instance-port">Port</label><input id="instance-port" name="port" type="number" min="1" max="65535" step="1" inputmode="numeric" disabled><small class="muted">The port your server listens on inside the instance.</small></div><div class="form-field"><label for="instance-device">Device</label><select id="instance-device" name="deviceId" disabled><option value="">Any device with room</option></select></div><div class="form-field instance-userdata"><label for="instance-userdata">Startup script <span class="muted">(optional)</span></label><textarea id="instance-userdata" name="userData" rows="3" maxlength="16384" spellcheck="false" placeholder="apt-get update &amp;&amp; apt-get install -y curl" disabled></textarea><small class="muted">Runs once with sh after the instance first starts.</small></div><button type="submit" class="button primary" disabled>Launch instance</button></form>` : ''}
+          <div data-instance-list></div>
+          <div class="compute-panel-body instance-console" data-instance-console hidden></div>
+        </section>
         <section class="panel compute-panel"><div class="panel-header"><div><h2>Batches</h2><p>Range totals combine verified chunk results from every device.</p></div></div><div data-compute-batches></div></section>
         <section class="panel compute-panel"><div class="panel-header"><div><h2>Jobs</h2><p>See allocations, actual results, and elapsed worker time.</p></div></div><div data-compute-jobs></div></section>
       </div>`;
@@ -82,8 +93,16 @@
       return `${number(start)}–${number(end)}`;
     }
 
+    function gib(mib) {
+      return number(Math.round(mib / 102.4) / 10);
+    }
+
+    function hostText(host) {
+      return host ? `Hosts instances: ${number(host.usedVcpus)} of ${number(host.maxVcpus)} vCPUs, ${gib(host.usedMemoryMiB)} of ${gib(host.maxMemoryMiB)} GiB` : '';
+    }
+
     function deviceRows(devices) {
-      return devices.map(device => `<tr><th scope="row"><strong>${esc(device.name)}</strong><small>${esc([device.kind, device.platform].filter(Boolean).join(' · '))}</small></th><td>${pill(device.online ? 'Online' : device.revoked ? 'Revoked' : 'Offline', device.online ? 'good' : device.revoked ? 'danger' : '')}${device.rejectedResults ? `<small>${number(device.rejectedResults)} rejected ${device.rejectedResults === 1 ? 'result' : 'results'}</small>` : ''}</td><td>${number(device.logicalCores)} threads${device.memoryGiB == null ? '' : `<br>${number(device.memoryGiB)} GiB RAM reported`}</td><td>${number(device.busySlots)} / ${number(device.slots)}</td><td>${esc(timestamp(device.lastSeenAt, true))}</td>${canManage ? `<td><button type="button" class="button secondary" data-compute-action="revoke" data-compute-id="${esc(device.id)}" aria-label="Revoke ${esc(device.name)}"${device.revoked || requestPending ? ' disabled' : ''}>Revoke</button></td>` : ''}</tr>`).join('');
+      return devices.map(device => `<tr><th scope="row"><strong>${esc(device.name)}</strong><small>${esc([device.kind, device.platform].filter(Boolean).join(' · '))}</small></th><td>${pill(device.online ? 'Online' : device.revoked ? 'Revoked' : 'Offline', device.online ? 'good' : device.revoked ? 'danger' : '')}${device.rejectedResults ? `<small>${number(device.rejectedResults)} rejected ${device.rejectedResults === 1 ? 'result' : 'results'}</small>` : ''}</td><td>${number(device.logicalCores)} threads${device.memoryGiB == null ? '' : `<br>${number(device.memoryGiB)} GiB RAM reported`}${device.instanceHost ? `<small>${esc(hostText(device.instanceHost))}</small>` : ''}</td><td>${number(device.busySlots)} / ${number(device.slots)}</td><td>${esc(timestamp(device.lastSeenAt, true))}</td>${canManage ? `<td><button type="button" class="button secondary" data-compute-action="revoke" data-compute-id="${esc(device.id)}" aria-label="Revoke ${esc(device.name)}"${device.revoked || requestPending ? ' disabled' : ''}>Revoke</button></td>` : ''}</tr>`).join('');
     }
 
     function jobRows(jobs, devices) {
@@ -112,6 +131,109 @@
         const controls = batch.status === 'running' ? `<button type="button" class="button secondary" data-compute-action="cancel-batch" data-compute-id="${esc(batch.id)}" aria-label="Cancel batch ${esc(rangeText(batch.start, batch.end))}"${requestPending ? ' disabled' : ''}>Cancel</button>` : '—';
         return `<tr><th scope="row"><strong>${esc(rangeText(batch.start, batch.end))}</strong><small>${esc(`${number(batch.chunkCount)} ${batch.chunkCount === 1 ? 'chunk' : 'chunks'} · ${batch.crossCheck ? 'cross-checked on two devices' : 'one device per chunk, unverified'}`)}</small></th><td>${pill(labels[batch.status] || 'Unknown', batch.status === 'completed' ? 'good' : batch.status === 'failed' ? 'danger' : '')}</td><td>${number(batch.completedChunks)} / ${number(batch.chunkCount)} chunks</td><td>${esc(total)}</td><td>${esc(time)}<small>${esc(duration(batch.workerMs))} device CPU time</small></td>${canManage ? `<td>${controls}</td>` : ''}</tr>`;
       }).join('');
+    }
+
+    const instanceLabels = {
+      pending: 'Pending', running: 'Running', stopping: 'Stopping', stopped: 'Stopped', 'shutting-down': 'Shutting down',
+      terminated: 'Terminated', failed: 'Failed', unreachable: 'Unreachable',
+    };
+
+    function instanceUrl(instance) {
+      const relay = snapshot?.relay;
+      if (!relay?.available || !instance.port || instance.status !== 'running') return '';
+      return `http://${instance.id}.localhost:${relay.port}/`;
+    }
+
+    function instanceRows(instances) {
+      return instances.map(instance => {
+        const plan = snapshot.instanceCatalog?.plans.find(item => item.id === instance.plan);
+        const url = instanceUrl(instance);
+        const usage = instance.status === 'running' && instance.cpuPercent != null
+          ? `${number(instance.cpuPercent)}% CPU${instance.memoryUsedMiB != null ? ` · ${number(Math.round(instance.memoryUsedMiB))} MiB` : ''}` : '—';
+        const live = instance.status !== 'terminated';
+        const button = (action, label, enabled = true) => `<button type="button" class="button secondary" data-compute-action="instance-${action}" data-compute-id="${esc(instance.id)}" aria-label="${esc(label)} ${esc(instance.name)}"${!enabled || requestPending ? ' disabled' : ''}>${esc(label)}</button>`;
+        const controls = !live ? '—' : `<div class="instance-actions">${instance.desired === 'stopped' ? button('start', 'Start') : button('stop', 'Stop', instance.desired === 'running')}${button('reboot', 'Reboot', instance.status === 'running')}${button('connect', 'Connect', instance.status === 'running')}${button('terminate', 'Terminate')}</div>`;
+        const note = instance.error && ['failed', 'terminated'].includes(instance.status) ? `<small>${esc(instance.error)}</small>` : instance.status === 'unreachable' ? '<small>The host device is offline.</small>' : '';
+        const address = url ? `<a class="text-link" href="${esc(url)}" target="_blank" rel="noopener">Open</a><small><code>${esc(url)}</code></small>`
+          : !live ? '—' : instance.port ? `<small>Port ${number(instance.port)}${instance.status === 'running' ? '' : ' · available while running'}</small>` : '<small>No port</small>';
+        return `<tr><th scope="row"><strong>${esc(instance.name)}</strong><small>${esc(instance.image)} · ${esc(instance.id)}</small></th><td>${pill(instanceLabels[instance.status] || 'Unknown', instance.status === 'running' ? 'good' : ['failed', 'unreachable'].includes(instance.status) ? 'danger' : '')}${note}</td><td>${esc(instance.deviceName || 'Removed device')}</td><td>${esc(plan ? plan.label : instance.plan)}<small>${number(instance.vcpus)} vCPU · ${gib(instance.memoryMiB)} GiB</small></td><td>${esc(usage)}</td><td>${address}</td>${canManage ? `<td>${controls}</td>` : ''}</tr>`;
+      }).join('');
+    }
+
+    function renderInstanceConsole() {
+      const box = panel?.querySelector('[data-instance-console]');
+      if (!box) return;
+      const instance = snapshot?.instances?.find(item => item.id === consoleInstanceId);
+      if (!instance || instance.status === 'terminated' || !canManage) {
+        consoleInstanceId = '';
+        box.hidden = true;
+        setMarkup(box, '');
+        return;
+      }
+      box.hidden = false;
+      const state = commandState?.instanceId === instance.id ? commandState : null;
+      const status = state ? { queued: 'Waiting for the device…', sent: 'Running on the device…', completed: 'Completed', failed: state.exitCode != null ? `Exited with code ${state.exitCode}` : 'Failed', 'timed-out': 'Timed out' }[state.status] || '' : '';
+      const output = state ? `<div class="instance-output-head"><strong>${esc(state.label)}</strong><span class="muted" role="status">${esc(status)}</span></div><pre class="instance-output" tabindex="0">${esc(state.output || (state.error || (['queued', 'sent'].includes(state.status) ? '' : '(no output)')))}${state.truncated ? '\n… earlier output was cut to fit.' : ''}</pre>${state.error && state.output ? `<p class="form-error">${esc(state.error)}</p>` : ''}` : '<p class="muted">Commands run with sh inside the instance and must finish within 60 seconds.</p>';
+      const busy = commandPending || ['queued', 'sent'].includes(state?.status);
+      setMarkup(box, `<div class="instance-console-head"><h3>Connected to ${esc(instance.name)}</h3><button type="button" class="button secondary" data-compute-action="instance-close" data-compute-id="${esc(instance.id)}">Close</button></div><form class="instance-command" data-instance-command><label for="instance-command-input" class="visually-hidden">Command</label><input id="instance-command-input" name="command" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="uname -a"${busy ? ' disabled' : ''}><button type="submit" class="button primary"${busy ? ' disabled' : ''}>Run</button><button type="button" class="button secondary" data-compute-action="instance-logs" data-compute-id="${esc(instance.id)}"${busy ? ' disabled' : ''}>Show logs</button></form>${output}`);
+    }
+
+    async function runInstanceCommand(instanceId, body, label) {
+      if (commandPending || !canManage) return;
+      commandPending = true;
+      commandState = { instanceId, label, status: 'queued', output: '' };
+      renderInstanceConsole();
+      try {
+        const { command } = await request('/instances/command', { instanceId, ...body });
+        commandState = { ...commandState, ...command, label };
+        commandPending = false;
+        renderInstanceConsole();
+        const deadline = Date.now() + 12 * 60_000;
+        while (panel && commandState?.id === command.id && ['queued', 'sent'].includes(commandState.status) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          const reply = await request('/instances/command/result', { commandId: command.id });
+          if (commandState?.id !== command.id) return;
+          commandState = { ...commandState, ...reply.command, label };
+          renderInstanceConsole();
+        }
+      } catch (error) {
+        commandState = { ...commandState, status: 'failed', error: error.message };
+      } finally {
+        commandPending = false;
+        renderInstanceConsole();
+        panel?.querySelector('#instance-command-input')?.focus({ preventScroll: true });
+      }
+    }
+
+    function renderInstances(devices) {
+      const list = panel.querySelector('[data-instance-list]');
+      const hostsBox = panel.querySelector('[data-instance-hosts]');
+      const instances = snapshot.instances || [];
+      const catalog = snapshot.instanceCatalog;
+      const hosts = devices.filter(device => device.instanceHost);
+      const onlineHosts = hosts.filter(device => device.online);
+      const command = `node compute-desktop.cjs --name "My computer" --slots 1 --host-instances`;
+      setMarkup(hostsBox, `<p class="compute-panel-body muted">${onlineHosts.length
+        ? `${number(onlineHosts.length)} ${onlineHosts.length === 1 ? 'device hosts' : 'devices host'} instances. ${esc(onlineHosts.map(device => `${device.name} has ${number(device.instanceHost.maxVcpus - device.instanceHost.usedVcpus)} of ${number(device.instanceHost.maxVcpus)} vCPUs and ${gib(device.instanceHost.maxMemoryMiB - device.instanceHost.usedMemoryMiB)} of ${gib(device.instanceHost.maxMemoryMiB)} GiB free`).join('; '))}. Instances in this pool reach each other by name, for example <code>curl http://web</code>.`
+        : `No online device hosts instances yet. With Docker running on the device, start the desktop agent with <code>--host-instances</code>, for example <code>${esc(command)}</code>.`}${snapshot.relay && !snapshot.relay.available ? ' The instance relay is not running, so instance addresses are unavailable. Install Node.js 22 and restart Kiln.' : ''}</p>`);
+      if (canManage && catalog) {
+        const form = panel.querySelector('[data-instance-launch]');
+        const { image, plan, deviceId, port } = form.elements;
+        setMarkup(image, catalog.images.map(item => `<option value="${esc(item.id)}">${esc(item.label)} · ${esc(item.id)}</option>`).join(''));
+        if (launchChoice.image && catalog.images.some(item => item.id === launchChoice.image)) image.value = launchChoice.image;
+        setMarkup(plan, catalog.plans.map(item => `<option value="${esc(item.id)}">${esc(item.label)} · ${number(item.vcpus)} vCPU, ${gib(item.memoryMiB)} GiB</option>`).join(''));
+        if (launchChoice.plan) plan.value = launchChoice.plan;
+        setMarkup(deviceId, '<option value="">Any device with room</option>' + onlineHosts.map(device => `<option value="${esc(device.id)}">${esc(device.name)}</option>`).join(''));
+        if (launchChoice.deviceId && onlineHosts.some(device => device.id === launchChoice.deviceId)) deviceId.value = launchChoice.deviceId;
+        const selected = catalog.images.find(item => item.id === image.value);
+        port.placeholder = selected?.port ? String(selected.port) : 'None';
+        const ready = !requestPending && onlineHosts.length > 0;
+        for (const field of form.elements) field.disabled = !ready;
+      }
+      const headers = ['Instance', 'Status', 'Device', 'Plan', 'Usage', 'Address'];
+      if (canManage) headers.push('Actions');
+      setMarkup(list, instances.length ? table('Server instances', headers, instanceRows(instances)) : `<p class="compute-panel-body">No instances yet.${canManage ? ' Launch one on a hosting device.' : ''}</p>`);
+      renderInstanceConsole();
     }
 
     function syncRangeFields() {
@@ -170,6 +292,7 @@
         deviceHeaders.push('Actions');
         jobHeaders.push('Actions');
       }
+      renderInstances(devices);
       setMarkup(panel.querySelector('[data-compute-devices]'), devices.length ? table('Connected devices', deviceHeaders, deviceRows(devices)) : `<p class="compute-panel-body">No devices paired yet.${canManage ? ' Create a code to connect your first device.' : ''}</p>`);
       const batchHeaders = ['Range', 'Status', 'Progress', 'Total', 'Time'];
       if (canManage) batchHeaders.push('Actions');
@@ -234,8 +357,44 @@
           syncRangeFields();
         }
         if (event.target.id === 'compute-target') targetId = event.target.value;
+        if (event.target.id === 'instance-image') {
+          launchChoice.image = event.target.value;
+          refreshView();
+        }
+        if (event.target.id === 'instance-plan') launchChoice.plan = event.target.value;
+        if (event.target.id === 'instance-device') launchChoice.deviceId = event.target.value;
       }, { signal });
       panel.addEventListener('submit', event => {
+        if (event.target.matches('[data-instance-launch]')) {
+          event.preventDefault();
+          const values = new FormData(event.target);
+          const port = String(values.get('port') || '').trim();
+          const body = {
+            name: String(values.get('name') || '').trim(), image: values.get('image'), plan: values.get('plan'),
+            port: port ? Number(port) : null, deviceId: values.get('deviceId') || null,
+            userData: String(values.get('userData') || '').trim() || null,
+          };
+          if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(body.name)) failure = 'Name the instance with 1 to 40 lowercase letters, numbers, or hyphens.';
+          else if (port && !(Number.isInteger(body.port) && body.port >= 1 && body.port <= 65535)) failure = 'Use a port from 1 to 65535.';
+          else {
+            const form = event.target;
+            void mutate('/instances', body, 'Instance launching').then(() => {
+              if (!failure) {
+                form.elements.name.value = '';
+                form.elements.userData.value = '';
+              }
+            });
+            return;
+          }
+          refreshView();
+          return;
+        }
+        if (event.target.matches('[data-instance-command]')) {
+          event.preventDefault();
+          const text = String(new FormData(event.target).get('command') || '').trim();
+          if (text && consoleInstanceId) void runInstanceCommand(consoleInstanceId, { type: 'exec', command: text }, `$ ${text}`);
+          return;
+        }
         if (!event.target.matches('[data-compute-queue]')) return;
         event.preventDefault();
         const values = new FormData(event.target);
@@ -268,6 +427,27 @@
         } else if (computeAction === 'cancel') {
           const job = snapshot?.jobs.find(item => item.id === computeId);
           confirm('Cancel CPU job', job?.checkId ? 'Kiln will stop accepting results for this chunk, including its other cross-check copies.' : 'Kiln will stop accepting results for this job.', button, () => mutate('/jobs/cancel', { jobId: computeId }, 'CPU job cancelled'));
+        } else if (computeAction.startsWith('instance-')) {
+          const instance = snapshot?.instances?.find(item => item.id === computeId);
+          if (!instance) return;
+          const action = computeAction.slice('instance-'.length);
+          if (action === 'connect') {
+            consoleInstanceId = instance.id;
+            if (commandState?.instanceId !== instance.id) commandState = null;
+            renderInstanceConsole();
+            panel.querySelector('#instance-command-input')?.focus();
+          } else if (action === 'close') {
+            consoleInstanceId = '';
+            renderInstanceConsole();
+          } else if (action === 'logs') {
+            void runInstanceCommand(instance.id, { type: 'logs' }, 'Recent logs');
+          } else if (action === 'terminate') {
+            confirm('Terminate instance', `${instance.name} and everything stored inside it will be deleted from ${instance.deviceName || 'its device'}. This cannot be undone.`, button,
+              () => mutate('/instances/action', { instanceId: instance.id, action: 'terminate' }, 'Instance terminating'));
+          } else {
+            const messages = { start: 'Instance starting', stop: 'Instance stopping', reboot: 'Instance rebooting' };
+            void mutate('/instances/action', { instanceId: instance.id, action }, messages[action]);
+          }
         } else if (computeAction === 'cancel-batch') {
           confirm('Cancel range batch', 'Kiln will stop every unfinished chunk in this batch. Completed chunks keep their results.', button, () => mutate('/jobs/cancel', { batchId: computeId }, 'Range batch cancelled'));
         }

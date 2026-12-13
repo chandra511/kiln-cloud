@@ -194,6 +194,7 @@
     { id: 'using-kiln', title: 'Using Kiln Cloud', icon: 'book', description: 'Find resources, work with inventory, and recover from common errors.' },
     { id: 'advisor', title: 'Workshop advisor', icon: 'spark', description: 'Understand workshop evidence, personalized tips, and how to connect a local Ollama model.' },
     { id: 'connected-compute', title: 'Connected compute', icon: 'machine', description: 'Pair phones and computers, share CPU slots, and verify jobs on connected hardware.' },
+    { id: 'device-instances', title: 'Server instances on devices', icon: 'machine', description: 'Run Linux servers as containers on paired computers, open them through Kiln, and run commands.' },
     { id: 'staging-release', title: 'Staging release lab', icon: 'layers', description: 'Plan and approve a shared deployment, diagnose a regression, roll back, and reconcile staging Bricks.' },
     { id: 'kiln-shell', title: 'Kiln Shell', icon: 'terminal', description: 'Practice the staging release from a browser command line with help, history, and completion.' },
     { id: 'cloud-gap-assessment', title: 'Cloud capability gap assessment', icon: 'layers', description: 'Compare Kiln’s current workflows with AWS and review the implementation backlog and phase checks.' },

@@ -12,10 +12,16 @@ param(
 
     [string]$StagingStatePath,
 
-    [string]$ProjectsStatePath
+    [string]$ProjectsStatePath,
+
+    # Port for the instance relay (kiln-relay.cjs). 0 uses the workshop port plus 10.
+    [ValidateRange(0, 65535)]
+    [int]$RelayPort = 0
 )
 
 if ($Port -eq $OllamaPort) { throw 'Choose separate ports for the workshop and Ollama.' }
+if ($RelayPort -eq 0) { $RelayPort = if ($Port -le 65525) { $Port + 10 } else { $Port - 10 } }
+if ($RelayPort -in @($Port, $OllamaPort)) { throw 'Choose a relay port that differs from the workshop and Ollama ports.' }
 Add-Type -AssemblyName System.Net.Http
 . (Join-Path $PSScriptRoot 'compute-coordinator.ps1')
 . (Join-Path $PSScriptRoot 'staging-coordinator.ps1')
@@ -44,8 +50,18 @@ $contentTypes = @{
 $workerFiles = @('compute-worker.html', 'compute-worker.js', 'compute-worker.css', 'compute-task.js')
 $consoleFiles = @('index.html', 'styles.css', 'app.js', 'advisor.js', 'simulator.js', 'learning.js', 'compute-console.js', 'staging-console.js', 'staging-console.css', 'shell-commands.js', 'shell-console.js', 'shell-console.css', 'projects-console.js', 'projects-console.css', 'README.md') + $workerFiles
 $allowedHosts = @('127.0.0.1', "127.0.0.1:$Port", 'localhost', "localhost:$Port")
-$workerPaths = @('/api/compute/pair', '/api/compute/worker/claim', '/api/compute/worker/result', '/api/compute/worker/disconnect')
-$operatorPaths = @('/api/compute/overview', '/api/compute/pairing', '/api/compute/jobs', '/api/compute/jobs/cancel', '/api/compute/devices/revoke')
+$workerPaths = @('/api/compute/pair', '/api/compute/worker/claim', '/api/compute/worker/result', '/api/compute/worker/disconnect',
+    '/api/compute/worker/instances', '/api/compute/worker/command-result', '/api/compute/relay/authorize')
+$operatorPaths = @('/api/compute/overview', '/api/compute/pairing', '/api/compute/jobs', '/api/compute/jobs/cancel', '/api/compute/devices/revoke',
+    '/api/compute/instances', '/api/compute/instances/action', '/api/compute/instances/command', '/api/compute/instances/command/result')
+# Most compute bodies fit in 4 KiB. These carry startup scripts, instance reports, or command output.
+$computeBodyLimitsKiB = @{
+    '/api/compute/instances' = 24
+    '/api/projects/v1/compute/instances' = 24
+    '/api/compute/worker/instances' = 32
+    '/api/compute/worker/command-result' = 96
+    '/api/compute/worker/claim' = 8
+}
 $stagingReadPaths = @('/api/staging/actors', '/api/staging/overview')
 $stagingWritePaths = @('/api/staging/session', '/api/staging/preview', '/api/staging/approve', '/api/staging/apply', '/api/staging/run', '/api/staging/rollback', '/api/staging/reset', '/api/staging/incidents/acknowledge', '/api/staging/incidents/close')
 $projectComputeRoutes = @{
@@ -54,6 +70,10 @@ $projectComputeRoutes = @{
     '/api/projects/v1/compute/jobs' = @{ path = '/api/compute/jobs'; method = 'POST'; required = @('presetId'); optional = @('deviceId', 'start', 'end', 'chunks', 'crossCheck') }
     '/api/projects/v1/compute/jobs/cancel' = @{ path = '/api/compute/jobs/cancel'; method = 'POST'; required = @(); optional = @('jobId', 'batchId') }
     '/api/projects/v1/compute/devices/revoke' = @{ path = '/api/compute/devices/revoke'; method = 'POST'; required = @('deviceId'); optional = @() }
+    '/api/projects/v1/compute/instances' = @{ path = '/api/compute/instances'; method = 'POST'; required = @('name', 'image', 'plan'); optional = @('port', 'deviceId', 'userData') }
+    '/api/projects/v1/compute/instances/action' = @{ path = '/api/compute/instances/action'; method = 'POST'; required = @('instanceId', 'action'); optional = @() }
+    '/api/projects/v1/compute/instances/command' = @{ path = '/api/compute/instances/command'; method = 'POST'; required = @('instanceId', 'type'); optional = @('command') }
+    '/api/projects/v1/compute/instances/command/result' = @{ path = '/api/compute/instances/command/result'; method = 'POST'; required = @('commandId'); optional = @() }
 }
 $projectsReadPaths = @('/api/projects/v1/actors')
 $projectsPostPaths = @(
@@ -440,6 +460,7 @@ function Invoke-ProjectComputeRequest {
         $result.data.access = $scope.access
         $result.data.workerUrl = $WorkerUrl
         $result.data.remoteWorkerAccess = [bool]$WorkerUrl
+        $result.data.relay = $relayInfo
     }
     return $result
 }
@@ -482,7 +503,7 @@ function Invoke-WorkshopRequest {
             return
         }
         $length = [int]$contentLength[0]
-        $bodyLimitKiB = if ($isProjects) { 8 } else { 4 }
+        $bodyLimitKiB = if ($computeBodyLimitsKiB.ContainsKey($Path)) { $computeBodyLimitsKiB[$Path] } elseif ($isProjects) { 8 } else { 4 }
         if ($length -lt 2 -or $length -gt ($bodyLimitKiB * 1KB)) {
             Send-JsonResponse $Stream '413 Payload Too Large' @{ error = "The $serviceLabel request must fit within $bodyLimitKiB KiB." }
             return
@@ -520,6 +541,10 @@ function Invoke-WorkshopRequest {
         if ($Path -ceq '/api/compute/overview' -and $result.status -eq '200 OK') {
             $result.data.workerUrl = $WorkerUrl
             $result.data.remoteWorkerAccess = [bool]$WorkerUrl
+            $result.data.relay = $relayInfo
+        }
+        if ($Path -ceq '/api/compute/worker/claim' -and $result.status -eq '200 OK' -and $result.data.ContainsKey('instances') -and $relayInfo.available) {
+            $result.data.relayPort = $RelayPort
         }
         Send-JsonResponse $Stream $result.status $result.data
     }
@@ -598,8 +623,7 @@ function Invoke-StaticRequest {
     Send-Response $stream '200 OK' -ContentType $contentTypes[$file.Extension] -Body $body -Head:$isHead -WorkerAsset:($relativePath -cin $workerFiles)
 }
 
-$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
-$listener.ExclusiveAddressUse = $true
+$listener = $null
 function Open-WorkshopStateLock {
     param([string]$Path, [string]$Name)
     $digest = [System.Security.Cryptography.SHA256]::Create()
@@ -617,6 +641,29 @@ function Open-WorkshopStateLock {
         throw
     }
 }
+function Start-InstanceRelay {
+    $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $script = Join-Path $PSScriptRoot 'kiln-relay.cjs'
+    if (-not $node -or -not (Test-Path -LiteralPath $script -PathType Leaf)) {
+        Write-Host 'Instance relay not started: Node.js 22 or kiln-relay.cjs was not found. Instance URLs are unavailable.'
+        return $null
+    }
+    $info = [System.Diagnostics.ProcessStartInfo]::new($node.Source)
+    $info.Arguments = '"' + $script + '" --port ' + $RelayPort + ' --workshop-port ' + $Port + ' --parent-pid ' + $PID
+    # Shell launch never passes this process's sockets or log files to the relay, so a stopped workshop
+    # cannot leave its port or files held open.
+    $info.UseShellExecute = $true
+    $info.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $info.WorkingDirectory = $PSScriptRoot
+    # The relay proves itself to the coordinator with this per-run secret. It never leaves this computer.
+    [Environment]::SetEnvironmentVariable('KILN_RELAY_SECRET', $script:KilnRelaySecret, 'Process')
+    try { $process = [System.Diagnostics.Process]::Start($info) }
+    finally { [Environment]::SetEnvironmentVariable('KILN_RELAY_SECRET', $null, 'Process') }
+    Write-Host "Instance relay at http://localhost:$RelayPort/ (instances open at http://<instance-id>.localhost:$RelayPort/)"
+    return $process
+}
+$relayInfo = @{ port = $RelayPort; available = $false }
+$relayProcess = $null
 $computeStateLock = $null
 $stagingStateLock = $null
 $projectsStateLock = $null
@@ -624,6 +671,13 @@ try {
     $computeStateLock = Open-WorkshopStateLock $ComputeStatePath 'compute'
     $stagingStateLock = Open-WorkshopStateLock $StagingStatePath 'staging'
     $projectsStateLock = Open-WorkshopStateLock $ProjectsStatePath 'projects'
+    # Start the relay before creating the listening socket: Windows child processes inherit open socket
+    # handles, and an inherited listener would keep this port busy after the workshop stops.
+    $script:KilnRelaySecret = New-KilnComputeRandomText -Size 32
+    $relayProcess = Start-InstanceRelay
+    $relayInfo.available = $null -ne $relayProcess
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    $listener.ExclusiveAddressUse = $true
     $listener.Start()
     Initialize-ComputeCoordinator -StatePath $ComputeStatePath
     Initialize-StagingCoordinator -StatePath $StagingStatePath
@@ -651,7 +705,12 @@ try {
     }
 }
 finally {
-    $listener.Stop()
+    if ($null -ne $listener) { $listener.Stop() }
+    if ($null -ne $relayProcess) {
+        try { if (-not $relayProcess.HasExited) { $relayProcess.Kill() } }
+        catch { Write-Verbose 'The instance relay had already stopped.' }
+        $relayProcess.Dispose()
+    }
     if ($null -ne $advisor.Chat) { Close-AdvisorChat }
     foreach ($stateLock in @($projectsStateLock, $stagingStateLock, $computeStateLock)) {
         if ($null -eq $stateLock) { continue }

@@ -17,7 +17,18 @@ const workerEndpoints = new Set([
   '/api/compute/worker/claim',
   '/api/compute/worker/result',
   '/api/compute/worker/disconnect',
+  '/api/compute/worker/instances',
+  '/api/compute/worker/command-result',
 ]);
+// Devices that host instances reach the Kiln instance relay through these routes.
+const tunnelEndpoints = new Set(['/tunnel/poll', '/tunnel/respond']);
+const bodyLimits = {
+  '/api/compute/worker/claim': 8192,
+  '/api/compute/worker/instances': 32768,
+  '/api/compute/worker/command-result': 98304,
+  '/tunnel/poll': 4096,
+  '/tunnel/respond': 12 * 1024 * 1024,
+};
 const responseHeaders = {
   'cache-control': 'no-store',
   'connection': 'close',
@@ -27,6 +38,8 @@ const responseHeaders = {
 };
 const maxBody = 4096;
 const timeoutMs = 6000;
+// Tunnel polls wait up to 25 seconds for visitor traffic, so tunnel connections may stay open longer.
+const tunnelTimeoutMs = 40000;
 
 function privateAddress(address) {
   if (net.isIP(address) !== 4) return false;
@@ -44,7 +57,7 @@ function readPort(value, name) {
 
 function readOptions(argv) {
   const values = new Map();
-  const flags = new Set(['--bind', '--port', '--pfx', '--workshop-port', '--hostname']);
+  const flags = new Set(['--bind', '--port', '--pfx', '--workshop-port', '--hostname', '--relay-port']);
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -64,6 +77,7 @@ function readOptions(argv) {
   const port = readPort(values.get('--port') ?? '8768', '--port');
   const workshopPort = readPort(values.get('--workshop-port') ?? '8765', '--workshop-port');
   if (port === workshopPort) throw new Error('Use separate worker and workshop ports.');
+  const relayPort = readPort(values.get('--relay-port') ?? String(workshopPort <= 65525 ? workshopPort + 10 : workshopPort - 10), '--relay-port');
 
   const hostname = values.get('--hostname')?.toLowerCase();
   const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -75,7 +89,7 @@ function readOptions(argv) {
   const hosts = new Set([host + ':' + port]);
   if (port === 443) hosts.add(host);
   const origin = 'https://' + (port === 443 ? host : host + ':' + port);
-  return { bind, port, pfxPath, workshopPort, hosts, origin };
+  return { bind, port, pfxPath, workshopPort, relayPort, hosts, origin };
 }
 
 function headerValues(request, name) {
@@ -135,13 +149,40 @@ function relay(request, response, workshopPort, body, authorization) {
   upstream.end(body);
 }
 
+function relayTunnel(request, response, relayPort, body, authorization) {
+  const upstream = http.request({
+    hostname: '127.0.0.1',
+    port: relayPort,
+    method: 'POST',
+    path: request.url,
+    headers: {
+      host: '127.0.0.1:' + relayPort, connection: 'close', 'content-type': 'application/json',
+      'content-length': body.length, authorization,
+    },
+    agent: false,
+  }, result => {
+    const outgoing = { ...responseHeaders };
+    for (const name of ['content-type', 'content-length']) {
+      if (result.headers[name]) outgoing[name] = result.headers[name];
+    }
+    response.writeHead(result.statusCode, outgoing);
+    result.on('error', () => response.destroy());
+    result.pipe(response);
+  });
+  upstream.setTimeout(tunnelTimeoutMs, () => upstream.destroy());
+  upstream.on('error', () => sendProblem(response, 502, 'The Kiln instance relay is unavailable.'));
+  response.on('close', () => upstream.destroy());
+  upstream.end(body);
+}
+
 async function requestWorker(request, response, options) {
   const hosts = headerValues(request, 'host');
   if (hosts.length !== 1 || !options.hosts.has(hosts[0].toLowerCase())) {
     return sendProblem(response, 400, 'Open the worker using its configured HTTPS address.');
   }
   const asset = workerAssets.has(request.url);
-  if (!asset && !workerEndpoints.has(request.url)) {
+  const tunnel = tunnelEndpoints.has(request.url);
+  if (!asset && !tunnel && !workerEndpoints.has(request.url)) {
     return sendProblem(response, 404, 'This worker route was not found.');
   }
   const origins = headerValues(request, 'origin');
@@ -174,8 +215,9 @@ async function requestWorker(request, response, options) {
     return sendProblem(response, 400, 'Send a JSON body with one content length.');
   }
   const length = Number(contentLength[0]);
-  if (length < 2 || length > maxBody) {
-    return sendProblem(response, 413, 'The compute request must fit within 4 KiB.');
+  const limit = bodyLimits[request.url] || maxBody;
+  if (length < 2 || length > limit) {
+    return sendProblem(response, 413, 'The compute request is too large for this route.');
   }
   const auth = headerValues(request, 'authorization');
   if (auth.length > 1 || (auth.length === 1 && !/^Bearer [A-Za-z0-9_-]{43}$/i.test(auth[0]))) {
@@ -190,6 +232,10 @@ async function requestWorker(request, response, options) {
     parts.push(part);
   }
   if (received !== length) return sendProblem(response, 400, 'Send the declared JSON body length.');
+  if (tunnel) {
+    if (auth.length !== 1) return sendProblem(response, 401, 'Send the device token.');
+    return relayTunnel(request, response, options.relayPort, Buffer.concat(parts, received), auth[0]);
+  }
   return relay(request, response, options.workshopPort, Buffer.concat(parts, received), auth[0]);
 }
 
@@ -212,7 +258,7 @@ function startGateway(options) {
       minVersion: 'TLSv1.2',
       handshakeTimeout: timeoutMs,
       headersTimeout: timeoutMs,
-      requestTimeout: timeoutMs,
+      requestTimeout: tunnelTimeoutMs,
       connectionsCheckingInterval: 1000,
       maxHeaderSize: 8192,
     }, (request, response) => {
@@ -225,7 +271,7 @@ function startGateway(options) {
     throw new Error('The worker certificate could not be opened. Check the PFX file and its password.');
   }
   server.maxConnections = 48;
-  server.setTimeout(timeoutMs, socket => socket.destroy());
+  server.setTimeout(tunnelTimeoutMs, socket => socket.destroy());
   server.on('error', error => {
     process.stderr.write('Worker HTTPS listener could not start (' + (error.code || 'network error') + ').\n');
     process.exitCode = 1;
@@ -235,7 +281,7 @@ function startGateway(options) {
   });
 }
 
-const usage = 'node compute-gateway.cjs --bind <private IPv4> --pfx <file> [--port 8768] [--workshop-port 8765] [--hostname <certificate name>]';
+const usage = 'node compute-gateway.cjs --bind <private IPv4> --pfx <file> [--port 8768] [--workshop-port 8765] [--relay-port <workshop port + 10>] [--hostname <certificate name>]';
 if (process.argv.length === 3 && process.argv[2] === '--help') {
   process.stdout.write(usage + '\n');
 } else {

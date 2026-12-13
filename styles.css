@@ -362,6 +362,20 @@ dialog::backdrop { background: #0d2b22a3; }
 .compute-range-fields[hidden] { display: none; }
 .compute-range-fields .compute-check, .compute-range-fields p { grid-column: 1 / -1; }
 .compute-check { display: flex; align-items: center; gap: 8px; font-size: .875rem; }
+.instance-form { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+.instance-form .form-field small { display: block; margin-top: 4px; font-size: .75rem; }
+.instance-form .instance-userdata { grid-column: 1 / -1; }
+.instance-form textarea { width: 100%; font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: .8125rem; resize: vertical; }
+.instance-form .button { justify-self: start; }
+.instance-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.instance-actions .button { padding-inline: 10px; }
+.instance-console { border-top: 1px solid var(--control-border); padding-top: 14px; }
+.instance-console[hidden] { display: none; }
+.instance-console-head, .instance-output-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.instance-console-head h3 { font-size: 1rem; margin: 0; }
+.instance-command { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
+.instance-command input { font-family: var(--mono, ui-monospace, Consolas, monospace); }
+.instance-output { margin: 0; max-height: 22rem; overflow: auto; padding: 10px 12px; border-radius: 8px; background: #1f1622; color: #f6eee9; font: .8125rem/1.5 var(--mono, ui-monospace, Consolas, monospace); white-space: pre-wrap; word-break: break-word; }
 .compute-table table { min-width: 37rem; }
 .compute-table tbody th { text-transform: none; vertical-align: middle; text-align: left; }
 .compute-table tbody th, .compute-table td { padding: 8px 12px; }
@@ -370,7 +384,8 @@ dialog::backdrop { background: #0d2b22a3; }
 .compute-table .button { white-space: nowrap; }
 
 @media (max-width: 720px) {
-  .compute-setup, .compute-job-form, .compute-range-fields { grid-template-columns: minmax(0, 1fr); }
+  .compute-setup, .compute-job-form, .compute-range-fields, .instance-form { grid-template-columns: minmax(0, 1fr); }
+  .instance-command { grid-template-columns: minmax(0, 1fr); }
 }
 
 .advisor-shortcut { display: flex; align-items: center; gap: 10px; margin-top: 12px; min-height: 58px; padding: 9px 14px; }

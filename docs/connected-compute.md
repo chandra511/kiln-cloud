@@ -1,6 +1,6 @@
 # Connected compute
 
-Connected compute runs real CPU jobs on devices you choose to pair. The coordinator schedules work using the slots those devices offer, splits large prime ranges into chunks across devices, and verifies each result by a known answer or by a second device. Devices can join the Workshop device pool or the pool for a Shared Project. A completed practice CPU job uses 0 Bricks.
+Connected compute runs real CPU jobs on devices you choose to pair. To run long-lived Linux servers on a paired computer instead, see [Server instances on devices](device-instances.md). The coordinator schedules work using the slots those devices offer, splits large prime ranges into chunks across devices, and verifies each result by a known answer or by a second device. Devices can join the Workshop device pool or the pool for a Shared Project. A completed practice CPU job uses 0 Bricks.
 
 ```mermaid
 flowchart LR

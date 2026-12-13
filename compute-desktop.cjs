@@ -4,13 +4,16 @@ const { lookup } = require('node:dns');
 const http = require('node:http');
 const https = require('node:https');
 const { isIP } = require('node:net');
-const { availableParallelism, arch, platform, totalmem } = require('node:os');
+const fs = require('node:fs');
+const path = require('node:path');
+const { availableParallelism, arch, homedir, platform, totalmem } = require('node:os');
 const { createInterface } = require('node:readline/promises');
 const { Writable } = require('node:stream');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
 const { runTask, MAX_LIMIT, MAX_RANGE_END, MAX_RANGE_SPAN } = require('./compute-task.js');
+const { InstanceHost, detectDocker, tunnelPost } = require('./compute-host.cjs');
 
 // The coordinator releases any job that runs longer than 15 minutes.
 const MAX_RUNTIME_MS = 900_000;
@@ -92,7 +95,7 @@ function postJson(origin, path, body, { token, signal, timeoutMs = 8000 } = {}) 
       let size = 0;
       response.on('data', chunk => {
         size += chunk.length;
-        if (size <= 32768) chunks.push(chunk);
+        if (size <= 262144) chunks.push(chunk);
         else request.destroy(new Error('Coordinator response exceeded the size limit.'));
       });
       response.on('end', () => {
@@ -109,6 +112,8 @@ function parameters() {
   const { values } = parseArgs({ options: {
     url: { type: 'string', default: defaultOrigin }, name: { type: 'string' }, slots: { type: 'string' },
     kind: { type: 'string', default: 'desktop' }, help: { type: 'boolean', short: 'h' },
+    'host-instances': { type: 'boolean', default: false }, 'max-vcpus': { type: 'string' }, 'max-memory-gib': { type: 'string' },
+    forget: { type: 'boolean', default: false },
   } });
   if (values.help) return null;
   const name = values.name?.trim();
@@ -119,7 +124,49 @@ function parameters() {
     throw new Error(`Set --slots to a whole number between 1 and ${Math.min(4, logicalCores)} for this device.`);
   }
   if (!['desktop', 'laptop'].includes(values.kind)) throw new Error('Set --kind to desktop or laptop.');
-  return { origin: parseOrigin(values.url), name, slots, kind: values.kind, logicalCores };
+  const hostInstances = values['host-instances'];
+  const totalMiB = Math.floor(totalmem() / 1048576);
+  const maxVcpus = values['max-vcpus'] === undefined ? Math.max(1, Math.floor(logicalCores / 2)) : Number(values['max-vcpus']);
+  const maxMemoryMiB = values['max-memory-gib'] === undefined ? Math.max(512, Math.floor(totalMiB / 2)) : Math.round(Number(values['max-memory-gib']) * 1024);
+  if (hostInstances) {
+    if (!Number.isInteger(maxVcpus) || maxVcpus < 1 || maxVcpus > logicalCores) {
+      throw new Error(`Set --max-vcpus to a whole number from 1 to ${logicalCores}.`);
+    }
+    if (!Number.isInteger(maxMemoryMiB) || maxMemoryMiB < 512 || maxMemoryMiB > totalMiB) {
+      throw new Error(`Set --max-memory-gib between 0.5 and ${Math.floor(totalMiB / 1024)}.`);
+    }
+  }
+  return { origin: parseOrigin(values.url), name, slots, kind: values.kind, logicalCores, hostInstances, maxVcpus, maxMemoryMiB, forget: values.forget };
+}
+
+// A hosting device keeps its registration between runs, so its instances survive an agent restart.
+function sessionFile(origin) {
+  const directory = process.env.KILN_AGENT_STATE_DIR || path.join(homedir(), '.kiln', 'agents');
+  return path.join(directory, origin.host.replace(/[^A-Za-z0-9.-]/g, '_') + '.json');
+}
+
+function loadSession(origin) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(sessionFile(origin), 'utf8'));
+    if (/^dev-[0-9a-f]{16}$/.test(saved.deviceId) && /^[A-Za-z0-9_-]{43}$/.test(saved.token)) return saved;
+  } catch { /* No saved registration. */ }
+  return null;
+}
+
+function saveSession(origin, session) {
+  const file = sessionFile(origin);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify(session), { mode: 0o600 });
+}
+
+function forgetSession(origin) {
+  try { fs.unlinkSync(sessionFile(origin)); } catch { /* Already gone. */ }
+}
+
+function validTunnelRequest(request, host) {
+  return request && /^[0-9a-f]{24}$/.test(request.rid) && host.desired.has(request.instanceId) &&
+    /^[A-Z]{1,16}$/.test(request.method) && typeof request.path === 'string' && request.path.startsWith('/') &&
+    request.path.length <= 8192 && request.headers && typeof request.headers === 'object' && typeof request.body === 'string';
 }
 
 async function readPairCode(session) {
@@ -192,37 +239,140 @@ async function main() {
   const settings = parameters();
   if (!settings) {
     console.log('Usage: node compute-desktop.cjs --name "My computer" --slots 1 [--kind desktop|laptop] [--url http://127.0.0.1:8765]');
+    console.log('       [--host-instances [--max-vcpus N] [--max-memory-gib N]] [--forget]');
+    console.log('--host-instances lets Kiln run server instances on this device as Docker containers.');
     return;
   }
-  const { origin, name, slots, kind, logicalCores } = settings;
+  const { origin, name, slots, kind, logicalCores, hostInstances } = settings;
+  if (settings.forget) {
+    const saved = loadSession(origin);
+    forgetSession(origin);
+    if (saved) await new InstanceHost({ deviceId: saved.deviceId, log: () => {} }).removeDevice(saved.deviceId);
+    console.log('Forgot the saved registration for this coordinator and removed its instance containers.');
+    return;
+  }
+  let instanceHostInfo = null;
+  if (hostInstances) {
+    const runtime = await detectDocker();
+    if (!runtime.ok) throw new Error(`This device cannot host instances. ${runtime.reason}`);
+    instanceHostInfo = { docker: true, maxVcpus: settings.maxVcpus, maxMemoryMiB: settings.maxMemoryMiB, runtime: `Docker ${runtime.version}` };
+  }
   const session = new AbortController();
   const signal = session.signal;
   const active = new Map();
   let token;
+  let deviceId;
   let failure;
+  let revoked = false;
+  let host = null;
+  let relayPort = null;
+  let tunnel = null;
+  let reporting = false;
+  let dockerWarned = false;
+  const runningCommands = new Set();
   function stop() { session.abort(); }
   function fail(message) {
     if (signal.aborted) return;
     failure = message;
     stop();
   }
+  function revokedAccess() {
+    revoked = true;
+    fail('Device access was revoked. Pair again to reconnect.');
+  }
+
+  function startTunnel() {
+    if (tunnel) return;
+    const base = origin.protocol === 'https:' ? origin.origin : relayPort ? `http://127.0.0.1:${relayPort}` : null;
+    if (!base) return;
+    tunnel = (async () => {
+      let warned = false;
+      while (!signal.aborted) {
+        try {
+          const reply = await tunnelPost(base, '/tunnel/poll', {}, token, { signal, timeoutMs: 35_000 });
+          if (warned) console.log('Instance relay connected again.');
+          warned = false;
+          for (const request of Array.isArray(reply?.requests) ? reply.requests : []) {
+            if (!validTunnelRequest(request, host)) continue;
+            host.forward(request)
+              .then(result => tunnelPost(base, '/tunnel/respond', result, token, { signal, timeoutMs: 30_000 }))
+              .catch(() => { /* The relay times the request out. */ });
+          }
+        } catch (error) {
+          if (signal.aborted) break;
+          if (error.status === 401) { revokedAccess(); break; }
+          if (!warned) console.log('Instance relay unavailable. Retrying.');
+          warned = true;
+          await awaitPoll(3000, signal);
+        }
+      }
+    })();
+  }
+
+  function handleHosting(reply) {
+    if (!host || !Array.isArray(reply?.instances)) return;
+    if (!host.setDesired(reply.instances)) {
+      fail('The coordinator sent an instance outside this device’s allowed images or limits.');
+      return;
+    }
+    if (Number.isInteger(reply.relayPort) && reply.relayPort > 0 && reply.relayPort < 65536) relayPort = reply.relayPort;
+    startTunnel();
+    if (!reporting) {
+      reporting = true;
+      host.reconcile()
+        .then(reports => { dockerWarned = false; return postJson(origin, 'worker/instances', { instances: reports }, { token, signal, timeoutMs: 15_000 }); })
+        .catch(error => {
+          if (signal.aborted) return;
+          if (error.status === 401 || error.status === 403) revokedAccess();
+          else if (!dockerWarned) {
+            dockerWarned = true;
+            console.log(`Could not update instances: ${error.message.split('\n')[0]}`);
+          }
+        })
+        .finally(() => { reporting = false; });
+    }
+    for (const command of Array.isArray(reply.commands) ? reply.commands : []) {
+      if (!host.validCommand(command) || runningCommands.has(command.id) || !host.desired.has(command.instanceId)) continue;
+      runningCommands.add(command.id);
+      if (command.type !== 'logs') console.log(command.type === 'user-data' ? 'Running a startup script.' : 'Running a command.');
+      host.runCommand(command)
+        .then(result => postJson(origin, 'worker/command-result', result, { token, signal, timeoutMs: 15_000 }))
+        .catch(() => { /* The coordinator times the command out. */ })
+        .finally(() => runningCommands.delete(command.id));
+    }
+  }
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 
   try {
     console.log(`Joining ${origin.origin} as ${name} with ${slots} CPU slot${slots === 1 ? '' : 's'}. Press Ctrl+C at any time to stop.`);
-    const memoryGiB = Math.round(totalmem() / (1024 ** 3) * 100) / 100;
-    const pairing = await postJson(origin, 'pair', {
-      code: await readPairCode(session), name, slots, kind, logicalCores,
-      platform: `${platform()} ${arch()} (Node.js)`, memoryGiB: memoryGiB >= 0.25 && memoryGiB <= 4096 ? memoryGiB : null,
-    }, { signal });
-    if (typeof pairing?.token !== 'string' || !/^[\w.-]{16,256}$/.test(pairing.token)) {
-      throw new Error('The coordinator did not issue a valid worker session.');
+    if (instanceHostInfo) {
+      console.log(`Hosting instances with up to ${instanceHostInfo.maxVcpus} vCPUs and ${(instanceHostInfo.maxMemoryMiB / 1024).toFixed(1)} GiB of memory (${instanceHostInfo.runtime}).`);
     }
-    token = pairing.token;
-    const heartbeatMs = Math.min(10000, Math.max(2000, (Number(pairing.heartbeatSeconds) || 5) * 1000));
-    const pool = pairing.projectId === 'sandbox' ? 'Sandbox project' : pairing.projectId === 'staging' ? 'Staging project' : 'Workshop device pool';
-    console.log(`Paired to ${pool}. Waiting for work.`);
+    const memoryGiB = Math.round(totalmem() / (1024 ** 3) * 100) / 100;
+    const saved = hostInstances ? loadSession(origin) : null;
+    let heartbeatMs = 5000;
+    if (saved) {
+      token = saved.token;
+      deviceId = saved.deviceId;
+      console.log('Resuming this device’s saved registration. Run with --forget to remove it.');
+    } else {
+      const pairing = await postJson(origin, 'pair', {
+        code: await readPairCode(session), name, slots, kind, logicalCores,
+        platform: `${platform()} ${arch()} (Node.js)`, memoryGiB: memoryGiB >= 0.25 && memoryGiB <= 4096 ? memoryGiB : null,
+        ...(instanceHostInfo ? { instanceHost: instanceHostInfo } : {}),
+      }, { signal });
+      if (typeof pairing?.token !== 'string' || !/^[\w.-]{16,256}$/.test(pairing.token)) {
+        throw new Error('The coordinator did not issue a valid worker session.');
+      }
+      token = pairing.token;
+      deviceId = pairing.deviceId;
+      heartbeatMs = Math.min(10000, Math.max(2000, (Number(pairing.heartbeatSeconds) || 5) * 1000));
+      const pool = pairing.projectId === 'sandbox' ? 'Sandbox project' : pairing.projectId === 'staging' ? 'Staging project' : 'Workshop device pool';
+      console.log(`Paired to ${pool}. Waiting for work.`);
+      if (hostInstances) saveSession(origin, { deviceId, token, name });
+    }
+    if (hostInstances) host = new InstanceHost({ deviceId, log: message => console.log(message) });
 
     function startJob(job) {
       const lease = new AbortController();
@@ -266,8 +416,11 @@ async function main() {
       try {
         const available = slots - active.size;
         for (let slot = 0; slot < Math.max(1, available); slot++) {
-          const reply = await postJson(origin, 'worker/claim', available > 0 ? {} : { heartbeatOnly: true }, { token, signal });
+          const claimBody = available > 0 ? {} : { heartbeatOnly: true };
+          if (instanceHostInfo && slot === 0) claimBody.instanceHost = instanceHostInfo;
+          const reply = await postJson(origin, 'worker/claim', claimBody, { token, signal });
           if (signal.aborted) break;
+          if (slot === 0) handleHosting(reply);
           if (Array.isArray(reply?.activeLeaseIds)) {
             for (const [id, entry] of active) {
               if (entry.computing && !reply.activeLeaseIds.includes(id)) entry.lease.abort();
@@ -284,7 +437,7 @@ async function main() {
         connectionInterrupted = false;
       } catch (error) {
         if (signal.aborted) break;
-        if (error.status === 401 || error.status === 403) fail('Device access was revoked. Pair again to reconnect.');
+        if (error.status === 401 || error.status === 403) revokedAccess();
         else if (!transient(error)) fail(error.message);
         else if (!connectionInterrupted) {
           console.log('Coordinator temporarily unavailable. Retrying the connection.');
@@ -303,6 +456,18 @@ async function main() {
   } finally {
     stop();
     await Promise.allSettled([...active.values()].map(entry => entry.done));
+    if (tunnel) await tunnel.catch(() => {});
+    if (host) {
+      if (revoked) {
+        console.log('Removing this device’s instance containers.');
+        forgetSession(origin);
+        await host.removeDevice(deviceId);
+      } else {
+        console.log('Stopping instances on this device. They start again when the agent reconnects.');
+        await host.stopAll();
+      }
+    }
+    if (revoked) token = undefined;
     if (token) {
       try { await postJson(origin, 'worker/disconnect', {}, { token, timeoutMs: 2500 }); }
       catch { /* The coordinator will expire remaining leases if it is unavailable. */ }
