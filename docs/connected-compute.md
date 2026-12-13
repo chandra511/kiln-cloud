@@ -88,7 +88,7 @@ A browser worker in a hidden tab claims no new jobs. It keeps sending heartbeats
 
 The console and its management APIs stay on loopback. A separate Node.js 22+ gateway on the coordinator offers the worker page and the device pairing, job claim, result, and disconnect endpoints over HTTPS. Phones can use the worker page in a browser.
 
-1. Use a private IPv4 address assigned to the host and a valid PKCS#12 (`.pfx`) file containing its TLS private key. The certificate must cover the exact IP or DNS address that devices open. Each device needs to trust the issuing CA.
+1. Run `.\new-worker-cert.ps1` to create the certificate for this computer's private address. It prints the commands for the next steps. [Server instances on devices](device-instances.md#host-instances-on-another-computer) explains the files it creates. To use your own certificate instead, use a private IPv4 address assigned to the host and a valid PKCS#12 (`.pfx`) file containing its TLS private key. The certificate must cover the exact IP or DNS address that devices open. Each device needs to trust the issuing CA.
 2. Keep the Kiln server running. In a separate terminal, start the gateway with your host's private address and certificate path. When the PFX is protected, supply its password to the gateway process through `KILN_WORKER_PFX_PASSWORD`.
 
    ```powershell

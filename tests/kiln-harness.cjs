@@ -84,7 +84,7 @@ function createClient(origin) {
 }
 
 // Starts serve.ps1 with state files in a fresh temporary folder. Returns the server process and helpers.
-async function startKiln(prefix) {
+async function startKiln(prefix, extraArgs = []) {
   const temp = await mkdtemp(join(await realpath(tmpdir()), prefix));
   const port = await localPort();
   let relayPort = await localPort();
@@ -94,7 +94,7 @@ async function startKiln(prefix) {
   const server = start('powershell.exe', [
     '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', join(repo, 'serve.ps1'),
     '-Port', String(port), '-RelayPort', String(relayPort), '-ProjectsStatePath', join(temp, 'projects.json'),
-    '-StagingStatePath', join(temp, 'staging.json'), '-ComputeStatePath', join(temp, 'compute.json'),
+    '-StagingStatePath', join(temp, 'staging.json'), '-ComputeStatePath', join(temp, 'compute.json'), ...extraArgs,
   ]);
   await waitFor(async () => {
     if (!server.logs.includes('Kiln Cloud at http://127.0.0.1:')) return false;

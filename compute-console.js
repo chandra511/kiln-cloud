@@ -144,6 +144,12 @@
       return `http://${instance.id}.localhost:${relay.port}/`;
     }
 
+    function instanceLanUrl(instance) {
+      const relay = snapshot?.relay;
+      if (!relay?.lanOrigin || !instanceUrl(instance)) return '';
+      return `${relay.lanOrigin}/i/${instance.id}/`;
+    }
+
     function instanceRows(instances) {
       return instances.map(instance => {
         const plan = snapshot.instanceCatalog?.plans.find(item => item.id === instance.plan);
@@ -154,7 +160,8 @@
         const button = (action, label, enabled = true) => `<button type="button" class="button secondary" data-compute-action="instance-${action}" data-compute-id="${esc(instance.id)}" aria-label="${esc(label)} ${esc(instance.name)}"${!enabled || requestPending ? ' disabled' : ''}>${esc(label)}</button>`;
         const controls = !live ? '—' : `<div class="instance-actions">${instance.desired === 'stopped' ? button('start', 'Start') : button('stop', 'Stop', instance.desired === 'running')}${button('reboot', 'Reboot', instance.status === 'running')}${button('connect', 'Connect', instance.status === 'running')}${button('terminate', 'Terminate')}</div>`;
         const note = instance.error && ['failed', 'terminated'].includes(instance.status) ? `<small>${esc(instance.error)}</small>` : instance.status === 'unreachable' ? '<small>The host device is offline.</small>' : '';
-        const address = url ? `<a class="text-link" href="${esc(url)}" target="_blank" rel="noopener">Open</a><small><code>${esc(url)}</code></small>`
+        const lanUrl = instanceLanUrl(instance);
+        const address = url ? `<a class="text-link" href="${esc(url)}" target="_blank" rel="noopener">Open</a><small><code>${esc(url)}</code></small>${lanUrl ? `<small>On your network: <code>${esc(lanUrl)}</code></small>` : ''}`
           : !live ? '—' : instance.port ? `<small>Port ${number(instance.port)}${instance.status === 'running' ? '' : ' · available while running'}</small>` : '<small>No port</small>';
         return `<tr><th scope="row"><strong>${esc(instance.name)}</strong><small>${esc(instance.image)} · ${esc(instance.id)}</small></th><td>${pill(instanceLabels[instance.status] || 'Unknown', instance.status === 'running' ? 'good' : ['failed', 'unreachable'].includes(instance.status) ? 'danger' : '')}${note}</td><td>${esc(instance.deviceName || 'Removed device')}</td><td>${esc(plan ? plan.label : instance.plan)}<small>${number(instance.vcpus)} vCPU · ${gib(instance.memoryMiB)} GiB</small></td><td>${esc(usage)}</td><td>${address}</td>${canManage ? `<td>${controls}</td>` : ''}</tr>`;
       }).join('');

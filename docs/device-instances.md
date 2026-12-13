@@ -103,21 +103,66 @@ Instances run code on someone's real computer, so both sides have limits.
 > [!IMPORTANT]
 > Containers are not virtual machines. They share the device's kernel. Only launch images and run commands you trust on devices whose owners agreed to host them. Instances see the device's total CPU and memory in tools like `nproc` and `free`, but Docker enforces the plan's limits.
 
-## Remote devices
+## Host instances on another computer
 
-A device on another computer connects through the worker HTTPS gateway, as described in [Connected compute](connected-compute.md#phase-4-connect-a-phone-or-second-computer-over-https). The gateway also carries the instance tunnel to the relay. Pass `--relay-port` if you changed the relay port:
+A laptop or second desktop on your private network can host instances too. It connects to Kiln through the worker HTTPS gateway, which also carries the instance tunnel. The device still makes only outgoing connections.
+
+1. **Create the certificate** on the Kiln computer:
+
+   ```powershell
+   .\new-worker-cert.ps1
+   ```
+
+   The script finds this computer's private IPv4 address, or takes `-Address`. It creates a private certificate authority (CA) and signs a certificate for that address with it. Then it deletes the CA's private key, so the CA can sign nothing else. It prints the exact commands for the next steps, and writes these files to `.kiln-local\certs`:
+
+   | File | Where it goes |
+   |---|---|
+   | `kiln-worker.pfx` and `kiln-worker-pfx-password.txt` | Stay on the Kiln computer. The gateway uses them. |
+   | `kiln-worker-ca.pem` | Copy it to each computer that runs the desktop agent. |
+   | `kiln-worker-ca.cer` | Install it as a trusted certificate on a phone that uses the browser worker. |
+
+2. **Start Kiln and the gateway** on the Kiln computer, in two terminals:
+
+   ```powershell
+   .\serve.ps1 -WorkerUrl 'https://192.168.1.20:8768/compute-worker.html' -RelayLanAddress auto
+   ```
+
+   ```powershell
+   $env:KILN_WORKER_PFX_PASSWORD = Get-Content .\.kiln-local\certs\kiln-worker-pfx-password.txt
+   node compute-gateway.cjs --bind 192.168.1.20 --port 8768 --pfx .\.kiln-local\certs\kiln-worker.pfx --workshop-port 8765
+   ```
+
+   Pass `--relay-port` to the gateway if you changed the relay port. Windows may ask whether Node.js can use private networks. Allow it for private networks only.
+
+3. **Start the agent** on the other computer, with Docker running. It needs Node.js 22, `compute-desktop.cjs`, `compute-host.cjs`, and the CA file:
+
+   ```powershell
+   $env:NODE_EXTRA_CA_CERTS = 'C:\path\to\kiln-worker-ca.pem'
+   node compute-desktop.cjs --url https://192.168.1.20:8768 --name "Laptop" --kind laptop --slots 1 --host-instances
+   ```
+
+   Enter a pairing code from the console. The agent refuses the gateway if it does not trust the certificate.
+
+## Open instances from other devices
+
+By default, instance addresses open only on the Kiln computer. To let phones and computers on your private network open them, start Kiln with `-RelayLanAddress`. Use `auto` to pick the connected network adapter's address, or give the address itself:
 
 ```powershell
-node compute-gateway.cjs --bind 192.168.1.20 --pfx worker.pfx --workshop-port 8765 --relay-port 8775
+.\serve.ps1 -RelayLanAddress auto
 ```
 
-Start the remote agent with the gateway address and `--host-instances`. Instance addresses still open only on the Kiln computer.
+The console then shows a second address for each instance, `http://<Kiln computer's address>:<relay port>/i/<instance-id>/`. Anyone on that network can open it, so only enable this on a network you trust.
+
+- The network listener serves instance pages only. Device tunnels stay on the Kiln computer and the HTTPS gateway, so device tokens never cross the network unencrypted.
+- Instance pages use plain HTTP on the network. Don't enter passwords or other secrets in them.
+- Pages open under the `/i/<instance-id>/` prefix. Relative links work, but an app that links to absolute paths such as `/style.css` breaks. The relay sends the prefix in the `X-Forwarded-Prefix` header for apps that support it.
 
 ## Limits
 
 - 32 instances per pool. Startup scripts up to 16 KiB, commands up to 2,000 characters, and command output up to 40,000 characters.
 - Command results are kept in memory until the Kiln server restarts. Instance records are saved with the compute state.
 - If a host goes offline, its instances show **Unreachable**. Kiln does not move instances to another device.
+- Instances are not reachable from the internet.
 - Instances have no persistent volumes, snapshots, or Bricks charges yet.
 
 ## Troubleshooting
@@ -140,3 +185,10 @@ Start the remote agent with the gateway address and `--host-instances`. Instance
   - stops, starts, and terminates it.
 
   It skips when Docker is not running.
+- `node tests/remote-host.e2e.cjs` checks a device on the network:
+  - creates a certificate with `new-worker-cert.ps1`;
+  - pairs a hosting agent through the HTTPS gateway on this computer's private address;
+  - opens its instance through the network listener;
+  - checks that a device without the CA is refused.
+
+  It skips without Docker or a private IPv4 address.

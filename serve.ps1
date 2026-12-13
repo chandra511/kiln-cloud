@@ -16,12 +16,46 @@ param(
 
     # Port for the instance relay (kiln-relay.cjs). 0 uses the workshop port plus 10.
     [ValidateRange(0, 65535)]
-    [int]$RelayPort = 0
+    [int]$RelayPort = 0,
+
+    # Private IPv4 address of this computer on which other devices may open instance pages, or 'auto'
+    # for the address of the connected network adapter. Empty keeps instance pages on this computer only.
+    [string]$RelayLanAddress
 )
 
 if ($Port -eq $OllamaPort) { throw 'Choose separate ports for the workshop and Ollama.' }
 if ($RelayPort -eq 0) { $RelayPort = if ($Port -le 65525) { $Port + 10 } else { $Port - 10 } }
 if ($RelayPort -in @($Port, $OllamaPort)) { throw 'Choose a relay port that differs from the workshop and Ollama ports.' }
+function Test-PrivateIPv4([string]$Text) {
+    $address = $null
+    if (-not [System.Net.IPAddress]::TryParse($Text, [ref]$address) -or
+        $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
+        $address.ToString() -ne $Text) { return $false }
+    $bytes = $address.GetAddressBytes()
+    return $bytes[0] -eq 10 -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or
+        ($bytes[0] -eq 192 -and $bytes[1] -eq 168)
+}
+if ($RelayLanAddress) {
+    $localAddresses = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+        Where-Object { $_.OperationalStatus -eq 'Up' } |
+        ForEach-Object {
+            $properties = $_.GetIPProperties()
+            foreach ($unicast in $properties.UnicastAddresses) {
+                if ($unicast.Address.AddressFamily -eq 'InterNetwork') {
+                    [pscustomobject]@{ Address = $unicast.Address.ToString(); HasGateway = @($properties.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -ne '0.0.0.0' }).Count -gt 0 }
+                }
+            }
+        } | Where-Object { Test-PrivateIPv4 $_.Address })
+    if ($RelayLanAddress -eq 'auto') {
+        $choice = @($localAddresses | Where-Object HasGateway | Select-Object -First 1)
+        if (-not $choice) { throw 'No connected network adapter has a private IPv4 address. Pass -RelayLanAddress with the address to use.' }
+        $RelayLanAddress = $choice[0].Address
+    } elseif (-not (Test-PrivateIPv4 $RelayLanAddress)) {
+        throw 'Set -RelayLanAddress to a private IPv4 address of this computer, such as 192.168.1.20, or to auto.'
+    } elseif ($RelayLanAddress -notin @($localAddresses | ForEach-Object Address)) {
+        throw "This computer has no connected network adapter with the address $RelayLanAddress."
+    }
+}
 Add-Type -AssemblyName System.Net.Http
 . (Join-Path $PSScriptRoot 'compute-coordinator.ps1')
 . (Join-Path $PSScriptRoot 'staging-coordinator.ps1')
@@ -650,6 +684,7 @@ function Start-InstanceRelay {
     }
     $info = [System.Diagnostics.ProcessStartInfo]::new($node.Source)
     $info.Arguments = '"' + $script + '" --port ' + $RelayPort + ' --workshop-port ' + $Port + ' --parent-pid ' + $PID
+    if ($RelayLanAddress) { $info.Arguments += ' --lan-address ' + $RelayLanAddress }
     # Shell launch never passes this process's sockets or log files to the relay, so a stopped workshop
     # cannot leave its port or files held open.
     $info.UseShellExecute = $true
@@ -660,9 +695,12 @@ function Start-InstanceRelay {
     try { $process = [System.Diagnostics.Process]::Start($info) }
     finally { [Environment]::SetEnvironmentVariable('KILN_RELAY_SECRET', $null, 'Process') }
     Write-Host "Instance relay at http://localhost:$RelayPort/ (instances open at http://<instance-id>.localhost:$RelayPort/)"
+    if ($RelayLanAddress) {
+        Write-Host "Devices on your private network open instances at http://${RelayLanAddress}:$RelayPort/i/<instance-id>/"
+    }
     return $process
 }
-$relayInfo = @{ port = $RelayPort; available = $false }
+$relayInfo = @{ port = $RelayPort; available = $false; lanOrigin = $(if ($RelayLanAddress) { "http://${RelayLanAddress}:$RelayPort" } else { $null }) }
 $relayProcess = $null
 $computeStateLock = $null
 $stagingStateLock = $null

@@ -1,6 +1,8 @@
 'use strict';
 
 // Kiln instance relay. Visitors open http://<instance-id>.localhost:<port>/ (or /i/<instance-id>/ on this port).
+// With --lan-address, other devices on the private network open http://<lan address>:<port>/i/<instance-id>/.
+// The LAN listener serves instance pages only: device tunnels stay on loopback and the HTTPS gateway.
 // Each request waits in a queue for the device that hosts the instance. The device agent long-polls
 // /tunnel/poll, forwards the request to the container on its own loopback port, and posts the reply to
 // /tunnel/respond. Devices never accept inbound connections, so instances work behind home routers.
@@ -28,7 +30,7 @@ const hopHeaders = new Set([
 function readOptions(argv) {
   const { values } = parseArgs({ args: argv, options: {
     port: { type: 'string' }, 'workshop-port': { type: 'string' }, bind: { type: 'string', default: '127.0.0.1' },
-    'parent-pid': { type: 'string' },
+    'parent-pid': { type: 'string' }, 'lan-address': { type: 'string' },
   } });
   const parentPid = values['parent-pid'] === undefined ? null : Number(values['parent-pid']);
   if (parentPid !== null && (!Number.isInteger(parentPid) || parentPid < 1)) throw new Error('--parent-pid must be a process id.');
@@ -38,10 +40,32 @@ function readOptions(argv) {
     if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error(`${name} must be a port from 1 to 65535.`);
   }
   if (values.bind !== '127.0.0.1') throw new Error('The relay listens on 127.0.0.1 only. Use compute-gateway.cjs for other devices.');
+  const lanAddress = values['lan-address'] ?? null;
+  if (lanAddress !== null && !isPrivateIPv4(lanAddress)) {
+    throw new Error('--lan-address must be a private IPv4 address of this computer, such as 192.168.1.20.');
+  }
   const secret = process.env.KILN_RELAY_SECRET;
   delete process.env.KILN_RELAY_SECRET;
   if (!secret || secret.length < 32) throw new Error('Start the relay from serve.ps1, which supplies its secret.');
-  return { port, workshopPort, secret, parentPid };
+  return { port, workshopPort, secret, parentPid, lanAddress };
+}
+
+function isPrivateIPv4(value) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(value));
+  if (!match) return false;
+  const [a, b, c, d] = match.slice(1).map(Number);
+  if ([a, b, c, d].some(part => part > 255)) return false;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+// Private-network visitors may only open instance pages. Tunnel and health routes stay on loopback, so
+// device tokens never cross the network in plain HTTP.
+function createLanListener(relay) {
+  return http.createServer((request, response) => {
+    if (/^\/i\/i-[0-9a-f]{16}(?:[/?]|$)/.test(request.url || '')) return relay.emit('request', request, response);
+    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    response.end('Open an instance at /i/<instance-id>/ on this address.');
+  });
 }
 
 function createRelay({ workshopPort, secret, authorize: authorizeOverride }) {
@@ -209,7 +233,7 @@ function createRelay({ workshopPort, secret, authorize: authorizeOverride }) {
     return sendJson(response, 404, { error: 'This tunnel route was not found.' });
   }
 
-  async function handleInstance(request, response, instanceId, path) {
+  async function handleInstance(request, response, instanceId, path, prefix = '') {
     const deviceId = routes.get(instanceId);
     const state = deviceId ? devices.get(deviceId) : null;
     if (!state || Date.now() - state.lastPollAt > DEVICE_FRESH_MS) {
@@ -229,6 +253,7 @@ function createRelay({ workshopPort, secret, authorize: authorizeOverride }) {
     }
     headers['x-forwarded-host'] = request.headers.host || '';
     headers['x-forwarded-proto'] = 'http';
+    if (prefix) headers['x-forwarded-prefix'] = prefix;
     headers['x-forwarded-for'] = request.socket.remoteAddress || '';
     const rid = randomBytes(12).toString('hex');
     const wire = { rid, instanceId, method: request.method, path, headers, body: body.toString('base64') };
@@ -278,8 +303,16 @@ function createRelay({ workshopPort, secret, authorize: authorizeOverride }) {
     const sub = /^(i-[0-9a-f]{16})\.localhost(?::\d+)?$/.exec(host);
     Promise.resolve().then(() => {
       if (sub) return handleInstance(request, response, sub[1], url);
-      const prefixed = /^\/i\/(i-[0-9a-f]{16})(\/.*)?$/.exec(url);
-      if (prefixed) return handleInstance(request, response, prefixed[1], prefixed[2] || '/');
+      const prefixed = /^\/i\/(i-[0-9a-f]{16})(\/[^]*|\?[^]*)?$/.exec(url);
+      if (prefixed) {
+        const rest = prefixed[2] || '';
+        // Relative links only resolve under the prefix when the address ends in a slash.
+        if (!rest.startsWith('/')) {
+          response.writeHead(308, { location: `/i/${prefixed[1]}/${rest}`, 'cache-control': 'no-store' });
+          return response.end();
+        }
+        return handleInstance(request, response, prefixed[1], rest, `/i/${prefixed[1]}`);
+      }
       if (url === '/tunnel/poll' || url === '/tunnel/respond') return handleTunnel(request, response, url);
       if (url === '/health') return sendJson(response, 200, { ok: true, devices: devices.size, routes: routes.size });
       return page(response, 404, 'Kiln instance relay', 'Open an instance at http://<instance-id>.localhost:<relay port>/.');
@@ -294,17 +327,31 @@ if (require.main === module) {
     server.requestTimeout = 60_000;
     server.headersTimeout = 15_000;
     // A relay from a workshop that just stopped can hold the port for a few seconds, so retry briefly.
-    let attempts = 0;
-    server.on('error', error => {
-      if (error.code === 'EADDRINUSE' && ++attempts < 30) {
-        setTimeout(() => server.listen(options.port, '127.0.0.1'), 500);
-        return;
-      }
-      console.error(`Instance relay stopped. ${error.message}`);
-      process.exit(1);
-    });
-    server.on('listening', () => console.log(`Kiln instance relay listening on 127.0.0.1:${options.port}`));
-    server.listen(options.port, '127.0.0.1');
+    const listen = (listener, address, required) => {
+      let attempts = 0;
+      listener.on('error', error => {
+        if (error.code === 'EADDRINUSE' && ++attempts < 30) {
+          setTimeout(() => listener.listen(options.port, address), 500);
+          return;
+        }
+        if (!required) {
+          console.error(`Instance relay could not listen on ${address}:${options.port} (${error.code || error.message}). Instances still open on this computer.`);
+          return;
+        }
+        console.error(`Instance relay stopped. ${error.message}`);
+        process.exit(1);
+      });
+      listener.on('listening', () => console.log(`Kiln instance relay listening on ${address}:${options.port}`));
+      listener.listen(options.port, address);
+    };
+    listen(server, '127.0.0.1', true);
+    if (options.lanAddress) {
+      const lan = createLanListener(server);
+      lan.requestTimeout = 60_000;
+      lan.headersTimeout = 15_000;
+      lan.maxConnections = 128;
+      listen(lan, options.lanAddress, false);
+    }
     // Exit with the workshop. serve.ps1 kills this process on a normal stop; this covers a crash.
     if (options.parentPid) {
       setInterval(() => {
@@ -318,4 +365,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createRelay };
+module.exports = { createRelay, createLanListener, isPrivateIPv4 };
